@@ -52,6 +52,22 @@ DEFAULT_VIDEO_OVERLAP_SECONDS = 15
 DEFAULT_AUDIO_CHUNK_SECONDS = 60
 DEFAULT_AUDIO_OVERLAP_SECONDS = 10
 DEFAULT_EMBEDDING_DIMENSIONS = 768
+# How many chunk embeddings to request concurrently. The Gemini embeddings model
+# returns exactly one embedding per call (passing a list of strings is treated as
+# ONE multi-part document, not a batch), so the only safe way to cut ingest wall
+# time is to issue the independent single-chunk calls concurrently instead of
+# serially. This is the primary fix for the local-ingest SIGTERM: wall time drops
+# ~Nx so growing memory files stop crossing the CLI's execFileSync timeout.
+# 8 keeps us well under Gemini per-minute limits while collapsing a 300s serial
+# ingest to well under a minute.
+DEFAULT_EMBEDDING_CONCURRENCY = 8
+# Chunks embedded-and-upserted per window during text ingest. Windowing keeps
+# the original incremental-persistence guarantee: each completed window is
+# written to Chroma before the next starts, so a SIGTERM or failure partway
+# through a large file still persists everything up to the last full window, and
+# a re-run skips it (already_exists). It also bounds each Chroma upsert so big
+# files don't issue one giant write.
+DEFAULT_INGEST_WINDOW = 64
 DEFAULT_SIMILARITY_THRESHOLD = 0.0  # return everything by default, let caller filter
 DEFAULT_MAX_TOKENS = 0  # 0 = unlimited
 DEFAULT_PREVIEW_CHARS = 300
@@ -247,10 +263,45 @@ def _retry_generate_content(client, *, model, contents, backoffs=(5, 15, 45)):
     raise last_err if last_err else RuntimeError("retry loop completed without response or error")
 
 
+def _retry_embed_content(client, *, model, contents, config, backoffs=(5, 15, 45)):
+    """Call client.models.embed_content with bounded retries on transient APIErrors.
+
+    Mirrors _retry_generate_content. Previously embed calls had NO retry: a
+    single transient 429 (RESOURCE_EXHAUSTED) or 503 (UNAVAILABLE) — common when
+    the whole fleet ingests memory on overlapping heartbeats — would either fail
+    the ingest outright or, combined with the serial per-chunk loop, push total
+    wall time past the CLI's execFileSync timeout and get the python process
+    SIGTERM'd mid-ingest (losing the whole run). Bounded retry on transient
+    errors makes each embed call self-healing.
+
+    Retries on HTTP code in TRANSIENT_HTTP_CODES or status name in
+    TRANSIENT_STATUS_NAMES; re-raises immediately on any other APIError; re-raises
+    last_err after all attempts exhausted. backoffs len = attempt count; tests
+    pass (0, 0, 0) to skip sleeps.
+    """
+    from google.genai import errors as _genai_errors
+    last_err = None
+    for attempt, backoff in enumerate(backoffs, start=1):
+        try:
+            return client.models.embed_content(model=model, contents=contents, config=config)
+        except _genai_errors.APIError as e:
+            last_err = e
+            is_transient = (e.code in TRANSIENT_HTTP_CODES) or (e.status in TRANSIENT_STATUS_NAMES)
+            if not is_transient:
+                raise
+            if attempt < len(backoffs):
+                print(f"    Transient embed error (HTTP {e.code} {e.status or ''}); retrying in {backoff}s (attempt {attempt}/{len(backoffs)})")
+                time.sleep(backoff)
+            else:
+                print(f"    Exhausted retries on transient embed error: HTTP {e.code} {e.status or ''}")
+    raise last_err if last_err else RuntimeError("embed retry loop completed without response or error")
+
+
 def embed_content(client, config, content, task_type="RETRIEVAL_DOCUMENT"):
     """Embed content using Gemini Embedding 2. Content can be text string or list of Parts."""
     from google.genai import types
-    result = client.models.embed_content(
+    result = _retry_embed_content(
+        client,
         model=config.get("embedding_model", "gemini-embedding-2-preview"),
         contents=content,
         config=types.EmbedContentConfig(
@@ -261,6 +312,60 @@ def embed_content(client, config, content, task_type="RETRIEVAL_DOCUMENT"):
     if _tracker:
         _tracker.track_embedding(content)
     return result.embeddings[0].values
+
+
+def embed_batch(client, config, contents, task_type="RETRIEVAL_DOCUMENT"):
+    """Embed a list of text chunks concurrently, preserving input order.
+
+    The Gemini embeddings model returns exactly one embedding per call (a list of
+    strings is treated as one multi-part document, not a batch), so each chunk
+    needs its own request. Those requests are independent, so we fan them out
+    over a bounded thread pool instead of awaiting each in series. A file that
+    previously took one ~5s round-trip PER chunk now completes in roughly
+    ceil(N / concurrency) rounds. This is the primary fix for the local-ingest
+    SIGTERM: wall time no longer scales linearly with chunk count, so growing
+    memory files stop crossing the CLI's execFileSync timeout ceiling.
+
+    Each call goes through _retry_embed_content so a transient 429/503 on any one
+    chunk self-heals rather than failing the whole file. Returns a list of
+    embedding-value lists, aligned 1:1 with `contents`. Token tracking happens
+    once, after the pool drains, to keep the (non-thread-safe) tracker single-
+    threaded.
+    """
+    from google.genai import types
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not contents:
+        return []
+
+    model = config.get("embedding_model", "gemini-embedding-2-preview")
+    embed_config = types.EmbedContentConfig(
+        output_dimensionality=config.get("embedding_dimensions", DEFAULT_EMBEDDING_DIMENSIONS),
+        task_type=task_type,
+    )
+    concurrency = max(1, int(config.get("embedding_concurrency", DEFAULT_EMBEDDING_CONCURRENCY)))
+
+    # The Gemini client wraps an httpx transport, which is safe for concurrent
+    # requests from multiple threads, so a single shared client is reused across
+    # workers (verified empirically: concurrent 65-chunk ingests return correct,
+    # retrievable embeddings). Each request is independent — no shared per-call
+    # state — so no per-worker client is needed.
+    def _embed_one(text):
+        result = _retry_embed_content(client, model=model, contents=text, config=embed_config)
+        return result.embeddings[0].values
+
+    workers = min(concurrency, len(contents))
+    if workers == 1:
+        out = [_embed_one(c) for c in contents]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # executor.map preserves input order in its results.
+            out = list(pool.map(_embed_one, contents))
+
+    if _tracker:
+        for c in contents:
+            _tracker.track_embedding(c)
+    return out
 
 
 def embed_multimodal(client, config, description_text, media_bytes, mime_type):
@@ -518,28 +623,50 @@ def ingest_text_file(client, config, collection, file_path):
         overlap=config.get("text_chunk_overlap", DEFAULT_TEXT_CHUNK_OVERLAP),
     )
 
-    count = 0
+    # Collect only the chunks that aren't already indexed.
+    pending_ids = []
+    pending_chunks = []
+    pending_indices = []
     for i, chunk in enumerate(chunks):
         doc_id = file_id(file_path, i)
         if already_exists(collection, doc_id):
             continue
+        pending_ids.append(doc_id)
+        pending_chunks.append(chunk)
+        pending_indices.append(i)
 
-        embedding = embed_content(client, config, chunk)
+    if not pending_chunks:
+        return 0
+
+    # Embed and upsert in windows. Within a window, embed calls fan out
+    # concurrently (embed_batch) so wall time stays roughly flat as files grow;
+    # between windows we upsert what's done before moving on, preserving the
+    # original incremental-persistence/resume behavior and bounding upsert size.
+    window = max(1, int(config.get("ingest_window", DEFAULT_INGEST_WINDOW)))
+    total = len(chunks)
+    count = 0
+    for start in range(0, len(pending_chunks), window):
+        w_ids = pending_ids[start:start + window]
+        w_chunks = pending_chunks[start:start + window]
+        w_indices = pending_indices[start:start + window]
+
+        embeddings = embed_batch(client, config, w_chunks)
+        ingested_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         collection.upsert(
-            ids=[doc_id],
-            embeddings=[embedding],
-            documents=[chunk],
+            ids=w_ids,
+            embeddings=embeddings,
+            documents=w_chunks,
             metadatas=[{
                 "source": str(file_path.resolve()),
                 "type": "text",
-                "chunk_index": i,
-                "total_chunks": len(chunks),
+                "chunk_index": idx,
+                "total_chunks": total,
                 "filename": file_path.name,
                 "file_ext": file_path.suffix.lower(),
-                "ingested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            }],
+                "ingested_at": ingested_at,
+            } for idx in w_indices],
         )
-        count += 1
+        count += len(w_chunks)
 
     return count
 
