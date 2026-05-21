@@ -157,6 +157,7 @@ export function queryKnowledgeBase(
     org: string;
     agent?: string;
     scope?: 'shared' | 'private' | 'all';
+    collection?: string;
     topK?: number;
     threshold?: number;
     frameworkRoot: string;
@@ -205,19 +206,27 @@ export function queryKnowledgeBase(
       : KB_QUERY_TIMEOUT_DEFAULT_MS,
   );
 
-  // Determine which collections to query based on scope
+  // Determine which collections to query. An explicit --collection overrides
+  // scope and targets exactly that collection — this is how the documented
+  // memory protocol reads back the dedicated `memory-{agent}` collection it
+  // ingests into. Without it, scope can only express the agent-/shared- pair.
+  // The timeout budget above applies per collection either way.
   const collections: string[] = [];
-  switch (scope) {
-    case 'shared':
-      collections.push(`shared-${org}`);
-      break;
-    case 'private':
-      collections.push(agent ? `agent-${agent}` : `shared-${org}`);
-      break;
-    case 'all':
-      collections.push(`shared-${org}`);
-      if (agent) collections.push(`agent-${agent}`);
-      break;
+  if (options.collection) {
+    collections.push(options.collection);
+  } else {
+    switch (scope) {
+      case 'shared':
+        collections.push(`shared-${org}`);
+        break;
+      case 'private':
+        collections.push(agent ? `agent-${agent}` : `shared-${org}`);
+        break;
+      case 'all':
+        collections.push(`shared-${org}`);
+        if (agent) collections.push(`agent-${agent}`);
+        break;
+    }
   }
 
   const runQuery = (col: string): string => {
@@ -329,6 +338,7 @@ export function ingestKnowledgeBase(
     org: string;
     agent?: string;
     scope?: 'shared' | 'private';
+    collection?: string;
     force?: boolean;
     frameworkRoot: string;
     instanceId: string;
@@ -359,9 +369,17 @@ export function ingestKnowledgeBase(
   const pythonPath = getVenvPython(frameworkRoot);
   const mmragPath = join(frameworkRoot, 'knowledge-base', 'scripts', 'mmrag.py');
 
-  // Determine collection name (same logic as kb-ingest.sh)
+  // Determine collection name. An explicit --collection overrides the
+  // scope-computed default: the documented memory protocol ingests memory into
+  // a dedicated `memory-{agent}` collection (and queries it the same way), which
+  // the scope shorthand can't express. Previously --collection was rejected as
+  // an unknown option, so every agent's documented heartbeat memory-ingest
+  // silently failed (exit 1, no ingest). Honoring it makes the CLI match the
+  // docs. Falls back to the scope default when not provided.
   let collection: string;
-  if (scope === 'private') {
+  if (options.collection) {
+    collection = options.collection;
+  } else if (scope === 'private') {
     if (!agent) throw new Error('--agent or CTX_AGENT_NAME required for --scope private');
     collection = `agent-${agent}`;
   } else {

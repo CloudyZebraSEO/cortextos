@@ -337,6 +337,54 @@ describe('queryKnowledgeBase — graceful missing-config', () => {
   });
 });
 
+describe('--collection override — documented memory-{agent} collection', () => {
+  it('ingest: explicit collection overrides the scope-computed name', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockReturnValue('');
+
+    ingestKnowledgeBase(['/mem.md'], {
+      ...baseOptions,
+      scope: 'private',
+      collection: 'memory-tester',
+    });
+
+    const [, argv] = execFileSyncMock.mock.calls[0] as [string, string[], object];
+    // Honors the explicit collection...
+    expect(argv).toEqual(expect.arrayContaining(['--collection', 'memory-tester']));
+    // ...and does NOT fall back to the scope-private default (agent-tester).
+    expect(argv).not.toContain('agent-tester');
+  });
+
+  it('ingest: without --collection, scope private still maps to agent-{agent}', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockReturnValue('');
+
+    ingestKnowledgeBase(['/mem.md'], { ...baseOptions, scope: 'private' });
+
+    const [, argv] = execFileSyncMock.mock.calls[0] as [string, string[], object];
+    expect(argv).toEqual(expect.arrayContaining(['--collection', 'agent-tester']));
+  });
+
+  it('query: explicit collection overrides scope and targets exactly that collection', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockReturnValue(JSON.stringify({ results: [] }));
+
+    queryKnowledgeBase(dummyPaths, 'recall', {
+      ...baseOptions,
+      scope: 'all',
+      collection: 'memory-tester',
+    });
+
+    // Exactly one query call, against the overridden collection only — not the
+    // scope=all pair (shared-TestOrg + agent-tester).
+    expect(execFileSyncMock).toHaveBeenCalledTimes(1);
+    const [, argv] = execFileSyncMock.mock.calls[0] as [string, string[], object];
+    expect(argv).toEqual(expect.arrayContaining(['--collection', 'memory-tester']));
+    expect(argv).not.toContain('shared-TestOrg');
+    expect(argv).not.toContain('agent-tester');
+  });
+});
+
 describe('kb warn messages — UX invariants', () => {
   it('both warn messages name the org and suggest "run setup"', () => {
     // Drive ingest path
