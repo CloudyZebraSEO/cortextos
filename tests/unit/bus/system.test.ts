@@ -185,6 +185,53 @@ describe('Bus System', () => {
       expect(report.status).toBe('nothing_to_stage');
       expect(report.blocked.length).toBeGreaterThan(0);
     });
+
+    it('blocks tracked code/build/config from auto-commit (reviewed-merge-only)', () => {
+      // Tracked source/build dirs + root configs must never be swept onto main
+      // by the daily snapshot — they reach main only via a reviewed branch merge.
+      mkdirSync(join(gitDir, 'src'), { recursive: true });
+      mkdirSync(join(gitDir, 'tests'), { recursive: true });
+      mkdirSync(join(gitDir, 'dashboard', 'src'), { recursive: true });
+      mkdirSync(join(gitDir, 'templates'), { recursive: true });
+      mkdirSync(join(gitDir, 'community'), { recursive: true });
+      writeFileSync(join(gitDir, 'src', 'foo.ts'), 'export const x = 1;');
+      writeFileSync(join(gitDir, 'tests', 'foo.test.ts'), 'test');
+      writeFileSync(join(gitDir, 'dashboard', 'src', 'page.tsx'), 'jsx');
+      writeFileSync(join(gitDir, 'templates', 't.md'), 'tmpl');
+      writeFileSync(join(gitDir, 'community', 'c.md'), 'comm');
+      writeFileSync(join(gitDir, 'package.json'), '{"name":"x"}');
+      writeFileSync(join(gitDir, 'package-lock.json'), '{}');
+      writeFileSync(join(gitDir, 'tsconfig.json'), '{}');
+      writeFileSync(join(gitDir, 'vitest.config.ts'), 'export default {}');
+      writeFileSync(join(gitDir, 'ecosystem.config.cjs'), 'module.exports = {}');
+      // A non-code file at the repo root must still stage normally.
+      writeFileSync(join(gitDir, 'NOTES.md'), 'plain notes');
+
+      // Pre-stage everything to reproduce the dangerous case: auto-commit may
+      // inherit an existing index, so merely declining to `git add` guarded
+      // files is insufficient. The real path must remove them from the index.
+      execSync('git add -A', { cwd: gitDir, stdio: 'pipe' });
+
+      const report = autoCommit(gitDir, false);
+
+      const dirBlocked = ['src/foo.ts', 'tests/foo.test.ts', 'dashboard/src/page.tsx', 'templates/t.md', 'community/c.md'];
+      for (const f of dirBlocked) {
+        expect(report.blocked).toContain(`${f}:excluded_directory`);
+        expect(report.staged).not.toContain(f);
+      }
+      const fileBlocked = ['package.json', 'package-lock.json', 'tsconfig.json', 'vitest.config.ts', 'ecosystem.config.cjs'];
+      for (const f of fileBlocked) {
+        expect(report.blocked).toContain(`${f}:tracked_code_review_required`);
+        expect(report.staged).not.toContain(f);
+      }
+      // Non-code root file is unaffected, and it is the ONLY file left staged.
+      expect(report.staged).toContain('NOTES.md');
+      const actuallyStaged = execSync('git diff --cached --name-only', {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      }).trim().split(/\r?\n/).filter(Boolean);
+      expect(actuallyStaged).toEqual(['NOTES.md']);
+    });
   });
 
   describe('checkGoalStaleness', () => {

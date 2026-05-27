@@ -41,7 +41,28 @@ const EXCLUDED_DIR_PREFIXES = [
   'node_modules/',
   '__pycache__/',
   '.venv/',
+  // Tracked source/build dirs must only reach main via a REVIEWED branch merge —
+  // never an unattended daily auto-commit snapshot. (orgs/ is gitignored, so the
+  // only thing auto-commit could otherwise stage is dirty work-in-progress code.)
+  'src/',
+  'tests/',
+  'dashboard/',
+  'templates/',
+  'community/',
 ];
+
+// Root-level tracked code/build/config files (no dir prefix) that likewise must
+// only land via a reviewed merge, not a daily snapshot.
+const EXCLUDED_TRACKED_FILES = new Set([
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+]);
+
+// Matches build/config files anywhere in the tree (e.g. vitest.config.ts,
+// tsup.config.ts, ecosystem.config.cjs, nested tsconfig.*.json).
+const TRACKED_CONFIG_RE =
+  /(?:^|\/)(?:tsconfig[^/]*\.json|[^/]*\.config\.(?:ts|js|mjs|cjs|json)|ecosystem\.config\.[^/]*)$/;
 
 const CREDENTIAL_PATTERNS = /(?:token=|key=|password=|secret=|sk-|ghp_|xoxb-|AKIA)/;
 
@@ -124,32 +145,45 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
 
   const staged: string[] = [];
   const blocked: string[] = [];
+  const blockedPaths = new Set<string>();
+  const block = (file: string, reason: string): void => {
+    blocked.push(`${file}:${reason}`);
+    blockedPaths.add(file);
+  };
 
   for (const file of changedFiles) {
     if (!file) continue;
 
     // Block .env files
     if (file.endsWith('.env') || file.includes('/.env')) {
-      blocked.push(`${file}:contains_credentials`);
+      block(file, 'contains_credentials');
       continue;
     }
 
     // Block .cortextos-env
     if (file === '.cortextos-env' || file.endsWith('/.cortextos-env')) {
-      blocked.push(`${file}:runtime_env`);
+      block(file, 'runtime_env');
       continue;
     }
 
     // Block binary/temp extensions
     const ext = extname(file);
     if (BINARY_TEMP_EXTENSIONS.has(ext)) {
-      blocked.push(`${file}:binary_or_temp`);
+      block(file, 'binary_or_temp');
       continue;
     }
 
     // Block excluded directories
     if (EXCLUDED_DIR_PREFIXES.some(prefix => file.startsWith(prefix))) {
-      blocked.push(`${file}:excluded_directory`);
+      block(file, 'excluded_directory');
+      continue;
+    }
+
+    // Block tracked code/build/config files — reviewed-merge-only, never an
+    // unattended daily auto-commit. Prevents the snapshot cron from sweeping
+    // WIP code onto main (root cause of the c9ee2cc incident, 2026-05-27).
+    if (EXCLUDED_TRACKED_FILES.has(file) || TRACKED_CONFIG_RE.test(file)) {
+      block(file, 'tracked_code_review_required');
       continue;
     }
 
@@ -160,7 +194,7 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
       try {
         const stat = statSync(fullPath);
         if (stat.isFile() && stat.size > MAX_FILE_SIZE) {
-          blocked.push(`${file}:over_10MB`);
+          block(file, 'over_10MB');
           continue;
         }
       } catch {
@@ -175,7 +209,7 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
         if (stat.isFile() && stat.size < MAX_FILE_SIZE) {
           const content = readFileSync(fullPath, 'utf-8');
           if (CREDENTIAL_PATTERNS.test(content)) {
-            blocked.push(`${file}:credential_pattern_detected`);
+            block(file, 'credential_pattern_detected');
             continue;
           }
         }
@@ -185,6 +219,24 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
     }
 
     staged.push(file);
+  }
+
+  // The index may already contain guarded files from an interrupted or manual
+  // staging pass. Merely declining to add them is not enough: a later commit
+  // would still sweep them in. Preserve the working-tree changes but remove
+  // every blocked path from the index on the real (non-dry-run) path.
+  if (!dryRun) {
+    for (const file of blockedPaths) {
+      try {
+        execFileSync('git', ['reset', 'HEAD', '--', file], {
+          cwd: projectDir,
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      } catch {
+        // Untracked blocked files are not in the index; nothing to remove.
+      }
+    }
   }
 
   if (staged.length === 0) {
