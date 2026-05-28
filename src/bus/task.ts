@@ -208,7 +208,7 @@ export function checkTaskDependencies(
  *      matching task file. Only runs when the fast path missed, so
  *      same-org operations take no perf hit.
  *
- * Task IDs are generated as `task_<epoch_ms>_<3digit_random>` so real
+ * Task IDs are generated as `task_<epoch_ms>_<8digit_random>` so real
  * collisions are effectively impossible — but if the scan ever finds the
  * same ID in multiple orgs (e.g. due to a bug in ID generation or a manual
  * file copy), we warn loudly naming the task ID, the match count, AND the
@@ -228,7 +228,15 @@ export function findTaskFile(paths: BusPaths, taskId: string): string | null {
   const sameOrg = join(paths.taskDir, `${taskId}.json`);
   if (existsSync(sameOrg)) return sameOrg;
 
-  // Fallback: cross-org scan.
+  // Same-org prefix fallback. The text task table intentionally truncates
+  // IDs to keep columns readable, so copied IDs can be one or more chars
+  // short. Resolve only unique task-shaped prefixes; ambiguous prefixes must
+  // never silently mutate the first matching task.
+  const sameOrgPrefixMatches = findTaskPrefixMatches(paths.taskDir, taskId, 'current');
+  if (sameOrgPrefixMatches.length === 1) return sameOrgPrefixMatches[0].path;
+  if (sameOrgPrefixMatches.length > 1) throw ambiguousTaskPrefixError(taskId, sameOrgPrefixMatches);
+
+  // Fallback: cross-org exact scan.
   const orgsRoot = join(paths.ctxRoot, 'orgs');
   const matches: Array<{ path: string; org: string }> = [];
   try {
@@ -243,16 +251,67 @@ export function findTaskFile(paths: BusPaths, taskId: string): string | null {
     return null; // orgs/ missing or unreadable
   }
 
-  if (matches.length === 0) return null;
-  if (matches.length > 1) {
-    const orgList = matches.map((m) => m.org).join(', ');
-    console.warn(
-      `[task] Ambiguous task id ${taskId}: found in ${matches.length} orgs (${orgList}). ` +
-      `Operating on the first match in org '${matches[0].org}'. ` +
-      `Review task ID generation if this recurs.`,
-    );
+  if (matches.length > 0) {
+    if (matches.length > 1) {
+      const orgList = matches.map((m) => m.org).join(', ');
+      console.warn(
+        `[task] Ambiguous task id ${taskId}: found in ${matches.length} orgs (${orgList}). ` +
+        `Operating on the first match in org '${matches[0].org}'. ` +
+        `Review task ID generation if this recurs.`,
+      );
+    }
+    return matches[0].path;
   }
-  return matches[0].path;
+
+  // Final fallback: cross-org unique prefix scan.
+  const prefixMatches: Array<{ path: string; org: string }> = [];
+  try {
+    for (const entry of readdirSync(orgsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      prefixMatches.push(
+        ...findTaskPrefixMatches(join(orgsRoot, entry.name, 'tasks'), taskId, entry.name),
+      );
+    }
+  } catch {
+    return null;
+  }
+  if (prefixMatches.length === 0) return null;
+  if (prefixMatches.length > 1) throw ambiguousTaskPrefixError(taskId, prefixMatches);
+  return prefixMatches[0].path;
+}
+
+function findTaskPrefixMatches(
+  taskDir: string,
+  taskId: string,
+  org: string,
+): Array<{ path: string; org: string }> {
+  if (!isTaskIdPrefix(taskId)) return [];
+  try {
+    return readdirSync(taskDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.startsWith(taskId) && entry.name.endsWith('.json'))
+      .map((entry) => ({ path: join(taskDir, entry.name), org }));
+  } catch {
+    return [];
+  }
+}
+
+function isTaskIdPrefix(taskId: string): boolean {
+  // Supports the current 26-char table display form:
+  // task_1779915358777_5281521 -> task_1779915358777_52815214.
+  // Reject very short prefixes like "task_" so callers cannot accidentally
+  // operate on a broad task set.
+  return taskId.length >= 20 && /^task_\d+_\d+$/.test(taskId);
+}
+
+function ambiguousTaskPrefixError(
+  taskId: string,
+  matches: Array<{ path: string; org: string }>,
+): Error {
+  const orgList = matches.map((m) => m.org).join(', ');
+  return new Error(
+    `[task] Ambiguous task id prefix ${taskId}: found ${matches.length} matches in orgs (${orgList}). ` +
+    `Use the full task id. Matches: ${matches.map((m) => m.path).join(', ')}`,
+  );
 }
 
 /**
@@ -277,12 +336,14 @@ export function updateTask(
   try {
     const content = readFileSync(filePath, 'utf-8');
     const task: Task = JSON.parse(content);
+    const resolvedTaskId = task.id || taskId;
     prevStatus = task.status;
     assignee = task.assigned_to;
     taskOrg = task.org || '';
     task.status = status;
     task.updated_at = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     atomicWriteSync(filePath, JSON.stringify(task));
+    appendTaskAudit(paths, resolvedTaskId, { event: 'update', agent: assignee || 'unknown', from: prevStatus, to: status });
   } catch (err) {
     throw new Error(`Task ${taskId} update failed: ${err}`);
   }
@@ -404,10 +465,11 @@ export function claimTask(
   } catch (err) {
     throw new Error(`Task ${taskId} claim failed (unreadable): ${err}`);
   }
+  const resolvedTaskId = task.id || taskId;
 
   const claimsDir = join(paths.taskDir, '.claims');
   ensureDir(claimsDir);
-  const claimPath = join(claimsDir, `${taskId}.claim`);
+  const claimPath = join(claimsDir, `${resolvedTaskId}.claim`);
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 
   // Idempotency: if this agent already owns the claim, succeed silently.
@@ -418,10 +480,10 @@ export function claimTask(
         return task;
       }
       throw new Error(
-        `Task ${taskId} already claimed by ${owner} (current status=${task.status})`,
+        `Task ${resolvedTaskId} already claimed by ${owner} (current status=${task.status})`,
       );
     } catch (err) {
-      if (err instanceof Error && err.message.startsWith(`Task ${taskId} already claimed`)) throw err;
+      if (err instanceof Error && err.message.includes(' already claimed by ')) throw err;
       // Unreadable claim file — fall through and try the exclusive write.
     }
   }
@@ -441,7 +503,7 @@ export function claimTask(
     let owner = 'unknown';
     try { owner = readFileSync(claimPath, 'utf-8').split('\t')[0]; } catch { /* stays 'unknown' */ }
     if (owner === agent) return task; // Benign race with self — treat as idempotent success.
-    throw new Error(`Task ${taskId} already claimed by ${owner}`);
+    throw new Error(`Task ${resolvedTaskId} already claimed by ${owner}`);
   }
 
   // Lock held — safe to mutate the task JSON.
@@ -455,9 +517,9 @@ export function claimTask(
     // Roll back the claim so a retry can succeed; we never want a ghost
     // lock surviving a write failure on the task JSON itself.
     try { unlinkSync(claimPath); } catch { /* best-effort */ }
-    throw new Error(`Task ${taskId} claim commit failed: ${err}`);
+    throw new Error(`Task ${resolvedTaskId} claim commit failed: ${err}`);
   }
-  appendTaskAudit(paths, taskId, { event: 'claim', agent, from: prevStatus, to: 'in_progress' });
+  appendTaskAudit(paths, resolvedTaskId, { event: 'claim', agent, from: prevStatus, to: 'in_progress' });
   return task;
 }
 
@@ -545,6 +607,7 @@ export function completeTask(
   try {
     const content = readFileSync(filePath, 'utf-8');
     const task: Task = JSON.parse(content);
+    const resolvedTaskId = task.id || taskId;
     prevStatus = task.status;
     assignee = task.assigned_to;
     taskOrg = task.org || '';
@@ -555,6 +618,19 @@ export function completeTask(
       task.result = result;
     }
     atomicWriteSync(filePath, JSON.stringify(task));
+    appendTaskAudit(paths, resolvedTaskId, { event: 'complete', agent: assignee || 'unknown', from: prevStatus, to: 'completed', note: result });
+
+    // Activity-feed event. Best-effort — the task is already persisted.
+    if (assignee) {
+      try {
+        logEvent(paths, assignee, taskOrg, 'task', 'task_completed', 'info', {
+          task_id: resolvedTaskId,
+          ...(result ? { result } : {}),
+        });
+      } catch {
+        // Never let observability break task completion.
+      }
+    }
   } catch (err) {
     throw new Error(`Task ${taskId} complete failed: ${err}`);
   }

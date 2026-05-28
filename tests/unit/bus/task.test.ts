@@ -113,6 +113,63 @@ describe('Task Management', () => {
       expect(content.result).toBe('Landing page done, committed at abc123');
     });
 
+    it('round-trips create -> list -> complete when the displayed task id is truncated', () => {
+      const taskId = createTask(paths, 'paul', 'acme', 'Truncated display id task', {
+        assignee: 'aurex',
+      });
+      expect(taskId).toHaveLength(27);
+
+      const listed = listTasks(paths, { agent: 'aurex' });
+      expect(listed.map((task) => task.id)).toContain(taskId);
+
+      // Mirrors the text table's ID column: src/cli/bus.ts renders the first
+      // 26 chars, which drops the final random digit from current task IDs.
+      const displayedId = taskId.substring(0, 26);
+      expect(displayedId).not.toBe(taskId);
+
+      completeTask(paths, displayedId, 'completed from copied table id');
+
+      const content = JSON.parse(readFileSync(join(paths.taskDir, `${taskId}.json`), 'utf-8'));
+      expect(content.status).toBe('completed');
+      expect(content.result).toBe('completed from copied table id');
+
+      const audit = readTaskAudit(paths, taskId);
+      expect(audit.map((entry) => entry.event)).toEqual(['create', 'complete']);
+    });
+
+    it('rejects ambiguous truncated task ids instead of completing the first match', () => {
+      const prefix = 'task_1779915358777_5281521';
+      mkdirSync(paths.taskDir, { recursive: true });
+      for (const suffix of ['4', '9']) {
+        const taskId = `${prefix}${suffix}`;
+        writeFileSync(
+          join(paths.taskDir, `${taskId}.json`),
+          JSON.stringify({
+            id: taskId,
+            title: `Ambiguous ${suffix}`,
+            description: '',
+            type: 'agent',
+            needs_approval: false,
+            status: 'pending',
+            assigned_to: 'aurex',
+            created_by: 'paul',
+            org: 'acme',
+            priority: 'normal',
+            project: '',
+            kpi_key: null,
+            created_at: '2026-05-28T00:00:00Z',
+            updated_at: '2026-05-28T00:00:00Z',
+            completed_at: null,
+            due_date: null,
+            archived: false,
+          }),
+          'utf-8',
+        );
+      }
+
+      expect(() => completeTask(paths, prefix, 'should not complete')).toThrow(/Ambiguous task id prefix/);
+    });
+
     it('emits a task/task_completed activity event for the assignee', () => {
       const taskId = createTask(paths, 'paul', 'acme', 'Complete-event task', {
         assignee: 'boris',
