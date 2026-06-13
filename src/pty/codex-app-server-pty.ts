@@ -924,9 +924,13 @@ export class CodexAppServerPTY {
     const turnId = typeof params.turnId === 'string' ? params.turnId : null;
     if (!turnId || !this._threadId) return;
 
+    const reportedModel = ['model', 'modelName', 'modelSlug']
+      .map((key) => tokenUsage[key])
+      .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+
     const entry = {
       timestamp: new Date().toISOString(),
-      model: this._config.model || 'gpt-5-codex',
+      model: reportedModel?.trim() || this._config.model || 'gpt-5-codex',
       input_tokens: typeof total.inputTokens === 'number' ? total.inputTokens : 0,
       output_tokens: typeof total.outputTokens === 'number' ? total.outputTokens : 0,
       cache_read_tokens: typeof total.cachedInputTokens === 'number' ? total.cachedInputTokens : 0,

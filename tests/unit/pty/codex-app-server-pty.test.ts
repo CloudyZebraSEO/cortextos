@@ -1233,6 +1233,34 @@ describe('CodexAppServerPTY thread/tokenUsage/updated → codex-tokens.jsonl', (
     expect(entry.model).toBe('gpt-5-codex-preview');
   });
 
+  it('prefers the model reported by codex-app-server token telemetry', () => {
+    const pty = new CodexAppServerPTY(mockEnv, { model: 'gpt-5-codex' });
+    (pty as unknown as { _threadId: string })._threadId = 'thread-9';
+    feedTokenUsage(pty, {
+      model: 'gpt-5.5',
+      last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+      total: { cachedInputTokens: 0, inputTokens: 100, outputTokens: 50, reasoningOutputTokens: 0, totalTokens: 150 },
+      modelContextWindow: 200000,
+    });
+
+    const entry = lastAppendedEntry()!;
+    expect(entry.model).toBe('gpt-5.5');
+  });
+
+  it('falls back to alternate token telemetry model field names', () => {
+    const pty = new CodexAppServerPTY(mockEnv, { model: 'gpt-5-codex' });
+    (pty as unknown as { _threadId: string })._threadId = 'thread-9';
+    feedTokenUsage(pty, {
+      modelSlug: 'gpt-5.5',
+      last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+      total: { cachedInputTokens: 0, inputTokens: 100, outputTokens: 50, reasoningOutputTokens: 0, totalTokens: 150 },
+      modelContextWindow: 200000,
+    });
+
+    const entry = lastAppendedEntry()!;
+    expect(entry.model).toBe('gpt-5.5');
+  });
+
   it('skips append when turnId is missing', () => {
     const pty = new CodexAppServerPTY(mockEnv, {});
     (pty as unknown as { _threadId: string })._threadId = 'thread-9';
