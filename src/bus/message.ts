@@ -7,6 +7,7 @@ import { atomicWriteSync, ensureDir } from '../utils/atomic.js';
 import { acquireLock, releaseLock } from '../utils/lock.js';
 import { randomString } from '../utils/random.js';
 import { validateAgentName, validatePriority } from '../utils/validate.js';
+import { postActivity } from './system.js';
 
 // ---------------------------------------------------------------------------
 // Security (H10): HMAC-SHA256 message signing
@@ -83,6 +84,29 @@ export function sendMessage(
   const inboxDir = join(paths.ctxRoot, 'inbox', to);
   ensureDir(inboxDir);
   atomicWriteSync(join(inboxDir, filename), JSON.stringify(message));
+
+  // Firehose: mirror every agent-to-agent message to the org activity channel
+  // in real time (Steve-requested). FULLY best-effort + non-blocking:
+  //   - postActivity no-ops fast (returns false, no network) when the org has no
+  //     activity-channel.env, so this adds zero cost where the firehose is unconfigured.
+  //   - Detached (not awaited) so it never delays the msgId return.
+  //   - postActivity already swallows its own errors; the try/catch + .catch here
+  //     are belt-and-suspenders so a channel/Telegram failure can NEVER break or
+  //     throw out of message delivery (the inbox write above already succeeded).
+  //   - No loop risk: postActivity posts to Telegram directly, never via sendMessage.
+  // org/frameworkRoot come from the agent process env (set for every bus subprocess);
+  // if absent we simply skip the mirror.
+  try {
+    const org = process.env.CTX_ORG;
+    const root = process.env.CTX_FRAMEWORK_ROOT;
+    if (org && root) {
+      const snippet = text.length > 200 ? `${text.slice(0, 200)}…` : text;
+      const line = `[msg] ${from} → ${to} (${priority}): ${snippet}`;
+      void postActivity(join(root, 'orgs', org), paths.ctxRoot, org, line).catch(() => {});
+    }
+  } catch {
+    /* firehose is best-effort — never let it break messaging */
+  }
 
   return msgId;
 }
