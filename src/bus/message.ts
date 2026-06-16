@@ -9,6 +9,11 @@ import { randomString } from '../utils/random.js';
 import { validateAgentName, validatePriority } from '../utils/validate.js';
 import { postActivity } from './system.js';
 
+// Client-side cap on the best-effort activity-channel firehose post (ms). Bounds
+// how long a slow/down channel can delay an agent-to-agent send (each runs as its
+// own CLI process that stays alive until the detached post settles).
+const FIREHOSE_POST_TIMEOUT_MS = 2500;
+
 // ---------------------------------------------------------------------------
 // Security (H10): HMAC-SHA256 message signing
 // ---------------------------------------------------------------------------
@@ -90,6 +95,12 @@ export function sendMessage(
   //   - postActivity no-ops fast (returns false, no network) when the org has no
   //     activity-channel.env, so this adds zero cost where the firehose is unconfigured.
   //   - Detached (not awaited) so it never delays the msgId return.
+  //   - BOUNDED at FIREHOSE_POST_TIMEOUT_MS: each agent-to-agent send runs as its
+  //     own short-lived CLI process, so a detached fetch keeps that process alive
+  //     until it settles (event-loop drain). The short client timeout caps how
+  //     long a slow/DOWN channel can delay the sender — without it, a down channel
+  //     would add the full ~15s Telegram timeout to EVERY message on the critical
+  //     path. Healthy channel completes in well under the cap.
   //   - postActivity already swallows its own errors; the try/catch + .catch here
   //     are belt-and-suspenders so a channel/Telegram failure can NEVER break or
   //     throw out of message delivery (the inbox write above already succeeded).
@@ -102,7 +113,7 @@ export function sendMessage(
     if (org && root) {
       const snippet = text.length > 200 ? `${text.slice(0, 200)}…` : text;
       const line = `[msg] ${from} → ${to} (${priority}): ${snippet}`;
-      void postActivity(join(root, 'orgs', org), paths.ctxRoot, org, line).catch(() => {});
+      void postActivity(join(root, 'orgs', org), paths.ctxRoot, org, line, undefined, FIREHOSE_POST_TIMEOUT_MS).catch(() => {});
     }
   } catch {
     /* firehose is best-effort — never let it break messaging */

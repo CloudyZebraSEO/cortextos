@@ -196,6 +196,9 @@ export class TelegramAPI {
     opts?: {
       parseMode?: 'HTML' | null;
       onParseFallback?: (reason: string) => void;
+      // Per-request client timeout (ms). Used by best-effort callers (e.g. the
+      // activity-channel firehose) to cap how long a slow/down channel can block.
+      timeoutMs?: number;
     },
   ): Promise<any> {
     const plainText = opts?.parseMode === null;
@@ -214,6 +217,7 @@ export class TelegramAPI {
         chunk,
         plainText ? null : 'HTML',
         isLastChunk ? replyMarkup : undefined,
+        opts?.timeoutMs,
       );
     }
     return lastResult;
@@ -227,6 +231,7 @@ export class TelegramAPI {
     text: string,
     parseMode: 'HTML' | null,
     replyMarkup: object | undefined,
+    timeoutMs?: number,
   ): Promise<any> {
     const basePayload: Record<string, unknown> = {
       chat_id: chatId,
@@ -238,7 +243,7 @@ export class TelegramAPI {
       parseMode === null ? basePayload : { ...basePayload, parse_mode: parseMode };
 
     try {
-      return await this.post('sendMessage', payload);
+      return await this.post('sendMessage', payload, timeoutMs ?? 15000);
     } catch (err) {
       // self_chat safety net: a 403 "bots can't send messages to bots" at
       // sendMessage time means CHAT_ID likely equals the bot's own user id.
