@@ -111,7 +111,12 @@ export function sendMessage(
     const org = process.env.CTX_ORG;
     const root = process.env.CTX_FRAMEWORK_ROOT;
     if (org && root) {
-      const snippet = text.length > 200 ? `${text.slice(0, 200)}…` : text;
+      // Normalize to a SINGLE LINE before posting (codex MEDIUM): the raw message
+      // body can contain newlines / Telegram markdown markers, which would forge
+      // extra lines or unintended formatting in the activity channel and weaken it
+      // as an audit stream. Collapse all whitespace runs to single spaces, then cap.
+      const oneLine = text.replace(/\s+/g, ' ').trim();
+      const snippet = oneLine.length > 200 ? `${oneLine.slice(0, 200)}…` : oneLine;
       const line = `[msg] ${from} → ${to} (${priority}): ${snippet}`;
       void postActivity(join(root, 'orgs', org), paths.ctxRoot, org, line, undefined, FIREHOSE_POST_TIMEOUT_MS).catch(() => {});
     }
