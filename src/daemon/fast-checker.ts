@@ -79,6 +79,20 @@ export class FastChecker {
   private pendingTgSeq: number = 0;
   // Authoritative in-memory mirror of the durable file (pid -> entry); flushed atomically.
   private pendingTgDurable: Map<string, { formatted: string; dedupKey?: string }> = new Map();
+
+  // Cron-fired prompts. Previously the cron scheduler injected directly into the PTY
+  // (agent-manager onFire -> injectAgent), bypassing the active-turn hold + re-queue
+  // here — so when two crons fired the same instant (or one fired mid-turn) the second
+  // prompt was silently DROPPED (atlas, 2026-06-22: a watchdog + autoresearch fire at
+  // 10:00Z delivered only the watchdog). Crons are BACKGROUND traffic (like inbox):
+  // they must hold while the agent is active and deliver when idle, never preempt and
+  // never drop. This durable queue gives them the same hold/re-queue/deliver-when-idle
+  // path as Telegram/inbox. pid prefix `cron-` distinguishes them from `tg-`.
+  private cronMessages: Array<{ formatted: string; pid: string }> = [];
+  private pendingCronFilePath: string = '';
+  private pendingCronSeq: number = 0;
+  private pendingCronDurable: Map<string, { formatted: string }> = new Map();
+
   private heldInboundCycles: number = 0;
 
   // Persistent dedup: message hashes to prevent duplicate delivery
@@ -131,6 +145,12 @@ export class FastChecker {
     // the process last stopped must be re-loaded here or they are lost permanently.
     this.pendingTgFilePath = join(paths.stateDir, '.pending-telegram.jsonl');
     this.loadPendingTelegram();
+
+    // Durable mirror of the in-memory cron queue (same rationale as Telegram: a cron
+    // fire advances cron-state, so a queued-but-not-injected prompt must survive a
+    // restart or it is lost).
+    this.pendingCronFilePath = join(paths.stateDir, '.pending-cron.jsonl');
+    this.loadPendingCron();
   }
 
   /**
@@ -202,6 +222,74 @@ export class FastChecker {
     let changed = false;
     for (const pid of pids) { if (this.pendingTgDurable.delete(pid)) changed = true; }
     if (changed) this.flushPendingTelegram();
+  }
+
+  // --- Cron queue (durable mirror of the Telegram pattern; background semantics) ---
+
+  /** Reload cron prompts persisted but not yet injected before the last stop/restart. */
+  private loadPendingCron(): void {
+    try {
+      if (!existsSync(this.pendingCronFilePath)) return;
+      const lines = readFileSync(this.pendingCronFilePath, 'utf8').split('\n').filter(l => l.trim());
+      let maxSeq = 0;
+      for (const line of lines) {
+        try {
+          const e = JSON.parse(line) as { pid: string; formatted: string };
+          if (!e.pid || typeof e.formatted !== 'string') continue;
+          this.pendingCronDurable.set(e.pid, { formatted: e.formatted });
+          this.cronMessages.push({ formatted: e.formatted, pid: e.pid });
+          const n = parseInt(e.pid.split('-').pop() || '0', 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        } catch { /* skip a single malformed line */ }
+      }
+      this.pendingCronSeq = maxSeq;
+      if (this.cronMessages.length > 0) {
+        this.log(`Recovered ${this.cronMessages.length} pending cron prompt(s) from durable queue`);
+      }
+    } catch (err) {
+      this.log(`Failed to load pending cron queue: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Atomic whole-file rewrite of the cron durable mirror. Returns false on failure. */
+  private flushPendingCron(): boolean {
+    try {
+      if (this.pendingCronDurable.size === 0) {
+        if (existsSync(this.pendingCronFilePath)) { try { unlinkSync(this.pendingCronFilePath); } catch { atomicWriteSync(this.pendingCronFilePath, ''); } }
+        return true;
+      }
+      const body = [...this.pendingCronDurable.entries()].map(([pid, e]) => JSON.stringify({ pid, formatted: e.formatted })).join('\n') + '\n';
+      atomicWriteSync(this.pendingCronFilePath, body);
+      return true;
+    } catch (err) {
+      this.log(`CRITICAL: failed to persist pending cron queue — a prompt may be lost on restart: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  private persistPendingCron(entry: { pid: string; formatted: string }): boolean {
+    this.pendingCronDurable.set(entry.pid, { formatted: entry.formatted });
+    return this.flushPendingCron();
+  }
+
+  private clearPendingCron(pids: string[]): void {
+    if (pids.length === 0) return;
+    let changed = false;
+    for (const pid of pids) { if (this.pendingCronDurable.delete(pid)) changed = true; }
+    if (changed) this.flushPendingCron();
+  }
+
+  /**
+   * Queue a cron-fired prompt for injection (called by the daemon's cron scheduler
+   * onFire). Goes through the same hold/re-queue/deliver-when-idle path as Telegram/
+   * inbox, so two same-instant fires both deliver (sequentially when idle) instead of
+   * the second being dropped. Returns durable-persistence success.
+   */
+  queueCronMessage(formatted: string): boolean {
+    const pid = `cron-${++this.pendingCronSeq}`;
+    const persisted = this.persistPendingCron({ pid, formatted });
+    this.cronMessages.push({ formatted, pid });
+    return persisted;
   }
 
   /**
@@ -304,7 +392,9 @@ export class FastChecker {
     const pendingInboxCount = this.countPendingInboxMessages();
 
     const agentActive = this.isAgentActive();
-    const plan = planInboundCycle(agentActive, queuedTelegramCount, pendingInboxCount);
+    // Cron prompts are background traffic (like inbox): fold them into the background
+    // count so they hold while the agent is active and only deliver when idle.
+    const plan = planInboundCycle(agentActive, queuedTelegramCount, pendingInboxCount + this.cronMessages.length);
 
     if (plan.hold) {
       // Only background (inbox/cron) traffic is pending while the agent is mid-turn — hold it.
@@ -344,6 +434,16 @@ export class FastChecker {
       });
     }
 
+    // Cron prompts are background traffic — drain them only when the agent is idle
+    // (same gate as inbox), so they hold during an active turn instead of being
+    // dropped. Two same-instant fires are both enqueued and both delivered here.
+    if (plan.injectInbox) {
+      while (this.cronMessages.length > 0) {
+        const msg = this.cronMessages.shift()!;
+        pendingMessages.push({ formatted: msg.formatted, ackIds: [], pid: msg.pid });
+      }
+    }
+
     // Inject if there's anything
     if (pendingMessages.length > 0) {
       const messageBlock = pendingMessages.map(msg => msg.formatted).join('');
@@ -364,9 +464,12 @@ export class FastChecker {
         for (const id of ackIds) {
           ackInbox(this.paths, id);
         }
-        // Telegram messages are now durably delivered to the PTY — drop them from the
-        // durable mirror so they are not re-injected on the next restart.
-        this.clearPendingTelegram(pendingMessages.filter(m => m.pid).map(m => m.pid!));
+        // Telegram + cron messages are now durably delivered to the PTY — drop them
+        // from their respective durable mirrors (by pid prefix) so they are not
+        // re-injected on the next restart.
+        const deliveredPids = pendingMessages.filter(m => m.pid).map(m => m.pid!);
+        this.clearPendingTelegram(deliveredPids.filter(p => p.startsWith('tg-')));
+        this.clearPendingCron(deliveredPids.filter(p => p.startsWith('cron-')));
         this.log(
           injected.ok
             ? `Injected ${messageBlock.length} bytes`
@@ -379,12 +482,20 @@ export class FastChecker {
           this.lastMessageInjectedAt = Date.now();
         }
       } else if (injected.code === 'NOT_RUNNING') {
-        const telegramToRequeue = pendingMessages.filter(msg => msg.ackIds.length === 0);
+        // Re-queue non-inbox traffic (no ackIds) into the correct queue by pid prefix —
+        // cron prompts must go back to the cron queue, NOT the Telegram queue, or they
+        // would be mis-handled as interrupts. Inbox messages stay unacked on disk.
+        const toRequeue = pendingMessages.filter(msg => msg.ackIds.length === 0);
+        const cronToRequeue = toRequeue.filter(m => m.pid?.startsWith('cron-'));
+        const telegramToRequeue = toRequeue.filter(m => !m.pid?.startsWith('cron-'));
         if (telegramToRequeue.length > 0) {
           this.telegramMessages.unshift(...telegramToRequeue);
         }
+        if (cronToRequeue.length > 0) {
+          this.cronMessages.unshift(...cronToRequeue.map(m => ({ formatted: m.formatted, pid: m.pid! })));
+        }
         this.log(
-          `Inbound injection deferred; agent not running. Re-queued ${telegramToRequeue.length} Telegram message(s), left ${ackIds.length} inbox message(s) unacked: ${injected.message}`,
+          `Inbound injection deferred; agent not running. Re-queued ${telegramToRequeue.length} Telegram + ${cronToRequeue.length} cron message(s), left ${ackIds.length} inbox message(s) unacked: ${injected.message}`,
         );
       }
     }

@@ -1652,10 +1652,17 @@ export class AgentManager {
       // dedup-rejected and treated as a dispatch failure.
       const firedAt = new Date().toISOString();
       const injection = `[CRON FIRED ${firedAt}] ${cron.name}: ${prompt}`;
-      const injected = this.injectAgent(agentName, injection);
-      if (!injected) {
-        throw new Error(`injectAgent returned false for agent "${agentName}" — agent may not be running`);
+      // Route through the agent's FastChecker durable cron queue rather than a direct
+      // PTY inject. Crons are background traffic: the queue holds them while the agent
+      // is mid-turn, re-queues if delivery defers, and delivers when idle. This fixes
+      // the same-instant collision where two crons firing together (e.g. a */30
+      // watchdog at :00 + a weekly cron at :00) dropped the second prompt, because the
+      // old direct inject had no hold/re-queue (atlas, task_1782126296924).
+      const entry = this.agents.get(agentName);
+      if (!entry?.checker) {
+        throw new Error(`agent "${agentName}" not in registry / no fast-checker — cannot queue cron "${cron.name}"`);
       }
+      entry.checker.queueCronMessage(injection);
     };
 
     const scheduler = new CronScheduler({
