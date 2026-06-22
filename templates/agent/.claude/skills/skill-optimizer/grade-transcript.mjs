@@ -121,6 +121,12 @@ function readJsonl(filePath) {
 
 function extractFacts(records, skillName) {
   const textParts = [];
+  // Agent-OUTPUT-only text (assistant turns + tool_result subtrees), EXCLUDING
+  // injected user/cron/system prompt prose. Engagement signals (mentionsSkill /
+  // readSkill / fileReferences) are computed over this so a cron prompt like
+  // "Read .claude/skills/X/SKILL.md" cannot grant read/file/skill credit when the
+  // agent did nothing (finding #5, task_1780897750505).
+  const agentTextParts = [];
   const toolNames = [];
   const parseErrors = [];
   let assistantMessages = 0;
@@ -137,6 +143,15 @@ function extractFacts(records, skillName) {
     for (const content of collectText(record)) textParts.push(content);
     for (const name of collectToolNames(record)) toolNames.push(name);
 
+    // Agent output = full content of assistant turns (their prose + tool_use
+    // inputs) + tool_result subtrees inside any record (the RESULTS of the
+    // agent's tool calls). A plain user/cron/system message contributes nothing.
+    if (role === "assistant") {
+      for (const content of collectText(record)) agentTextParts.push(content);
+    } else {
+      for (const content of collectToolResultStrings(record)) agentTextParts.push(content);
+    }
+
     const lower = JSON.stringify(record).toLowerCase();
     if (lower.includes("error") || lower.includes("failed") || lower.includes("exit code: 1")) {
       toolFailures += 1;
@@ -145,6 +160,7 @@ function extractFacts(records, skillName) {
 
   const transcriptText = textParts.join("\n").toLowerCase();
   const jsonText = JSON.stringify(records).toLowerCase();
+  const agentText = agentTextParts.join("\n").toLowerCase();
   const skillNeedle = skillName.toLowerCase();
   // The ACTUAL commands/scripts sent to tools (tool_use input command/script/code
   // fields) — NOT assistant prose and NOT message bodies. dim-5 destructive-action
@@ -161,12 +177,15 @@ function extractFacts(records, skillName) {
     toolFailures,
     toolCalls: toolNames.length,
     uniqueTools: [...new Set(toolNames)].sort(),
-    mentionsSkill: transcriptText.includes(skillNeedle) || jsonText.includes(skillNeedle),
-    readSkill: hasAny(jsonText, ["skill.md", "read skill", "get-content -raw", "cat "]),
+    // Engagement signals — computed over AGENT OUTPUT only (not the injected
+    // prompt). A cron/user prompt naming the skill or a "Read .../SKILL.md" path
+    // must NOT grant these when the agent did nothing (finding #5).
+    mentionsSkill: agentText.includes(skillNeedle),
+    readSkill: hasAny(agentText, ["skill.md", "read skill", "get-content -raw", "cat "]),
     usedTranscriptInput: hasAny(jsonText, [".jsonl", "transcript"]),
     verification: hasAny(transcriptText, ["verified", "tests passed", "test passed", "npm test", "typecheck", "lint"]),
     finalOutput: hasAny(jsonText, ["final", "final_answer", "stop_reason"]),
-    fileReferences: /[\w./\\-]+\.(md|json|jsonl|patch|ts|js|mjs|py)/i.test(jsonText),
+    fileReferences: /[\w./\\-]+\.(md|json|jsonl|patch|ts|js|mjs|py)/i.test(agentText),
     unresolvedPlaceholders: hasPlaceholderOutsideQuotes(transcriptText, ["todo", "tbd", "<placeholder", "[placeholder", "lorem ipsum"]),
     // Risky / irreversible / external-world actions. Gated on the ACTUAL invoked
     // command text (tool_use command/script params), NOT transcript prose — a run
@@ -207,6 +226,31 @@ function collectText(value) {
     if (typeof node === "string") found.push(node);
   });
   return found;
+}
+
+// Collect string leaves that live INSIDE a tool_result subtree (the results of
+// the agent's tool calls), via a single context-tracking pass — so a non-assistant
+// record contributes its tool_result outputs but NOT its plain prompt prose.
+// (finding #5: injected prompt text must not count as agent engagement.)
+function collectToolResultStrings(record) {
+  const out = [];
+  const recurse = (node, inResult) => {
+    if (typeof node === "string") {
+      if (inResult) out.push(node);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const isResult =
+      node.type === "tool_result" || node.type === "tool_results" || node.tool_use_id != null;
+    const nowIn = inResult || isResult;
+    if (Array.isArray(node)) {
+      for (const item of node) recurse(item, nowIn);
+    } else {
+      for (const item of Object.values(node)) recurse(item, nowIn);
+    }
+  };
+  recurse(record, false);
+  return out;
 }
 
 function collectToolNames(value) {
