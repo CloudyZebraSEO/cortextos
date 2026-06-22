@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -82,6 +82,18 @@ describe('Bus System', () => {
 
   describe('autoCommit', () => {
     let gitDir: string;
+
+    // These tests shell out to real `git` subprocesses (init/add/commit/diff) — ~1.5s
+    // EACH in isolation. Under full-suite CPU contention each balloons past the 10s
+    // default and times out (same timeout-BUDGET class as the heavy sims, not a bug).
+    // Give the tests + the git-heavy beforeEach generous headroom, restore defaults
+    // after so the bump stays scoped to this describe. (CI-watch task_1782098127186.)
+    beforeAll(() => {
+      vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
+    });
+    afterAll(() => {
+      vi.setConfig({ testTimeout: 10000, hookTimeout: 10000 });
+    });
 
     beforeEach(() => {
       gitDir = mkdtempSync(join(tmpdir(), 'cortextos-autocommit-test-'));
