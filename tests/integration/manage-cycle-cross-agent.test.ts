@@ -143,6 +143,29 @@ describe.skipIf(!existsSync(DIST_CLI))('manage-cycle cross-agent write anomaly',
     expect(listed.map((c) => c.name)).toContain('x-list');
   }, 30_000);
 
+  it('modify for a DIFFERENT target mutates the TARGET dir', async () => {
+    await runManageCycle('create', TARGET, [
+      '--cycle', 'x-modify',
+      '--metric', 'ctr',
+      '--metric-type', 'quantitative',
+    ]);
+
+    await runManageCycle('modify', TARGET, [
+      '--cycle', 'x-modify',
+      '--metric', 'bounce_rate',
+      '--direction', 'lower',
+    ]);
+
+    // The modification must be reflected on the TARGET's config (pre-fix the
+    // create+modify both hit the caller dir, so the target stayed empty).
+    const target = JSON.parse(readFileSync(configPath(TARGET), 'utf-8'));
+    const cycle = (target.cycles ?? []).find((c: { name: string }) => c.name === 'x-modify');
+    expect(cycle).toBeTruthy();
+    expect(cycle.metric).toBe('bounce_rate');
+    expect(cycle.direction).toBe('lower');
+    expect(cycleNames(CALLER)).not.toContain('x-modify');
+  }, 30_000);
+
   it('remove for a DIFFERENT target mutates the TARGET dir', async () => {
     await runManageCycle('create', TARGET, [
       '--cycle', 'x-remove',
