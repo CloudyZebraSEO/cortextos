@@ -795,6 +795,9 @@ busCommand
   .option('--json', 'Output as JSON')
   .action((opts: { agent?: string; status?: string; metric?: string; json?: boolean }) => {
     const env = resolveEnv();
+    // Validate --agent before interpolating it into a path (traversal guard; same
+    // class as the manage-cycle handler below).
+    if (opts.agent) { try { validateAgentName(opts.agent); } catch (err) { console.error(String(err)); process.exit(1); } }
     const agentDir = opts.agent && env.frameworkRoot
       ? join(env.frameworkRoot, 'orgs', env.org, 'agents', opts.agent)
       : (env.agentDir || process.cwd());
@@ -814,6 +817,9 @@ busCommand
   .action((opts: { agent?: string; format?: string }) => {
     const env = resolveEnv();
     const agentName = opts.agent || env.agentName;
+    // Validate --agent before interpolating it into a path (traversal guard; same
+    // class as the manage-cycle handler below).
+    if (opts.agent) { try { validateAgentName(opts.agent); } catch (err) { console.error(String(err)); process.exit(1); } }
     const agentDir = opts.agent && env.frameworkRoot
       ? join(env.frameworkRoot, 'orgs', env.org, 'agents', opts.agent)
       : (env.agentDir || process.cwd());
@@ -837,7 +843,20 @@ busCommand
   .option('--cycle <name>', 'Cycle name')
   .action((action: string, agent: string, opts: { metric?: string; metricType?: string; surface?: string; direction?: string; window?: string; measurement?: string; loopInterval?: string; enabled?: string; cycle?: string }) => {
     const env = resolveEnv();
-    const agentDir = env.agentDir || process.cwd();
+    // Validate the TARGET <agent> positional BEFORE interpolating it into a path:
+    // it is join()ed into the experiment dir below, so an unvalidated value like
+    // '..\\..' would escape the agents tree (path traversal, clobbering an arbitrary
+    // config.json). validateAgentName throws before agentDir is constructed or any
+    // file is written, so there is no partial-write window.
+    try { validateAgentName(agent); } catch (err) { console.error(String(err)); process.exit(1); }
+    // Resolve the experiment dir from the TARGET <agent> positional, not the caller —
+    // matches the list-experiments / gather-context handlers above. Without this, a
+    // cross-agent `manage-cycle create <other> ...` wrote to the CALLER's
+    // experiments/config.json and the target read [] (manage-cycle write-anomaly).
+    // Applies to all four actions (create/modify/remove/list) since they share this dir.
+    const agentDir = agent && env.frameworkRoot
+      ? join(env.frameworkRoot, 'orgs', env.org, 'agents', agent)
+      : (env.agentDir || process.cwd());
     if (opts.direction && opts.direction !== 'higher' && opts.direction !== 'lower') {
       console.error(`Invalid --direction '${opts.direction}'. Must be 'higher' or 'lower'`);
       process.exit(1);

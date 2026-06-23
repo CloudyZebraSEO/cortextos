@@ -48,6 +48,16 @@ describe('validateAgentName', () => {
     expect(() => validateAgentName('agent/path')).toThrow(); // slash
   });
 
+  it('rejects the manage-cycle path-traversal vectors (codex finding)', () => {
+    // The `bus manage-cycle <agent>` positional is interpolated into the
+    // experiment dir; these vectors must reject so they cannot escape the
+    // agents tree and clobber an arbitrary config.json.
+    expect(() => validateAgentName('..')).toThrow();
+    expect(() => validateAgentName('../..')).toThrow();
+    expect(() => validateAgentName('..\\..')).toThrow(); // Windows backslash
+    expect(() => validateAgentName('..\\..\\..\\windows')).toThrow();
+  });
+
   it('rejects mixed-case / PascalCase / CamelCase (BUG-041 regression)', () => {
     // BUG-041: these names passed through `cortextos add-agent` before the fix,
     // got written to disk, and then failed every `cortextos bus *` command at
