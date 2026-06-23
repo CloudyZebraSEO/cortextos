@@ -68,21 +68,27 @@ afterEach(() => {
   try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
+// The CALLER agent's shell env. CTX_PROJECT_ROOT is set alongside
+// CTX_FRAMEWORK_ROOT so the test fully controls path resolution and cannot
+// lean on any inherited live-env behavior (e.g. a CI worktree's real install).
+function callerEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    CTX_FRAMEWORK_ROOT: tmpRoot,
+    CTX_PROJECT_ROOT: tmpRoot,
+    CTX_ORG: ORG,
+    CTX_AGENT_NAME: CALLER,
+    CTX_AGENT_DIR: agentDir(CALLER), // caller's shell context — the bug's source
+  };
+}
+
 // Run `manage-cycle <action> <target> ...` AS the caller agent (caller's env),
 // pointed at a different target positional.
 async function runManageCycle(action: string, target: string, extraArgs: string[]): Promise<void> {
   await execFileAsync(
     process.execPath,
     [DIST_CLI, 'bus', 'manage-cycle', action, target, ...extraArgs],
-    {
-      env: {
-        ...process.env,
-        CTX_FRAMEWORK_ROOT: tmpRoot,
-        CTX_ORG: ORG,
-        CTX_AGENT_NAME: CALLER,
-        CTX_AGENT_DIR: agentDir(CALLER), // caller's shell context — the bug's source
-      },
-    },
+    { env: callerEnv() },
   );
 }
 
@@ -128,15 +134,7 @@ describe.skipIf(!existsSync(DIST_CLI))('manage-cycle cross-agent write anomaly',
     const { stdout } = await execFileAsync(
       process.execPath,
       [DIST_CLI, 'bus', 'manage-cycle', 'list', TARGET],
-      {
-        env: {
-          ...process.env,
-          CTX_FRAMEWORK_ROOT: tmpRoot,
-          CTX_ORG: ORG,
-          CTX_AGENT_NAME: CALLER,
-          CTX_AGENT_DIR: agentDir(CALLER),
-        },
-      },
+      { env: callerEnv() },
     );
 
     const listed = JSON.parse(stdout) as Array<{ name: string }>;
@@ -177,4 +175,40 @@ describe.skipIf(!existsSync(DIST_CLI))('manage-cycle cross-agent write anomaly',
     await runManageCycle('remove', TARGET, ['--cycle', 'x-remove']);
     expect(cycleNames(TARGET)).not.toContain('x-remove');
   }, 30_000);
+
+  // Path-traversal guard: the <agent> positional is interpolated into the
+  // experiment dir, so an unvalidated '..\\..' / '../..' would escape the agents
+  // tree and clobber an arbitrary config.json. validateAgentName must reject it
+  // BEFORE any write. Assert BOTH: the CLI exits non-zero (throw) AND no file was
+  // written outside the agents tree (escape paths stay ENOENT) — a throw that
+  // fired only after a partial write would pass a throw-only check.
+  for (const evil of ['../..', '..\\..']) {
+    it(`rejects traversal agent '${evil}' with no escape-write`, async () => {
+      // Candidate escape targets the buggy join could have produced.
+      const escapePaths = [
+        join(tmpRoot, 'orgs', 'experiments', 'config.json'),
+        join(tmpRoot, 'experiments', 'config.json'),
+        join(tmpRoot, 'orgs', ORG, 'experiments', 'config.json'),
+      ];
+
+      let threw = false;
+      try {
+        await runManageCycle('create', evil, [
+          '--cycle', 'x-evil',
+          '--metric', 'm',
+          '--metric-type', 'qualitative',
+        ]);
+      } catch {
+        threw = true; // non-zero exit from validateAgentName
+      }
+
+      expect(threw, 'traversal agent must be rejected (non-zero exit)').toBe(true);
+      for (const p of escapePaths) {
+        expect(existsSync(p), `no config.json should be written outside the agents tree: ${p}`).toBe(false);
+      }
+      // And nothing leaked into the legit agent dirs either (rejected before any write).
+      expect(cycleNames(CALLER)).not.toContain('x-evil');
+      expect(cycleNames(TARGET)).not.toContain('x-evil');
+    }, 30_000);
+  }
 });
