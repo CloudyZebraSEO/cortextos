@@ -140,19 +140,30 @@ export function resolveEnv(overrides?: Partial<CtxEnv>): CtxEnv {
  * Per D6: maintain this pattern.
  */
 /**
- * Double-quote a value for the .cortextos-env file. This file is `source`d by
+ * Single-quote a value for the .cortextos-env file. This file is `source`d by
  * the bash bus scripts (bus/_ctx-env.sh), and bash strips backslashes from an
  * UNQUOTED Windows path (`CTX_ROOT=C:\Users\steve\.cortextos\default` becomes
  * `C:Userssteve.cortextosdefault` because \U \s \. \d read as escape sequences).
- * Inside double quotes bash treats `\` as literal except before $ ` " \ newline,
- * so a Windows drive path is preserved. parseEnvFile() strips the surrounding
- * quotes again on the Node read path, so this is transparent there.
- * Idempotent: an already-double-quoted value is not double-wrapped.
+ *
+ * Single quotes make EVERY character literal in bash, so the path round-trips
+ * byte-for-byte. Double quotes are NOT enough: bash still expands `$...` and
+ * `` `...` `` inside them, and both `$` and backtick are legal Windows path /
+ * username characters (the path is derived from the user's home dir). The only
+ * character single quotes cannot hold is a single quote itself; that is emitted
+ * with the POSIX `'\''` idiom (close-quote, escaped-quote, reopen-quote), which
+ * parseEnvFile() decodes back on the Node read path.
+ * Idempotent: a value already wrapped in a matched quote pair (either kind) is
+ * unwrapped first so it is not double-wrapped.
  */
 function quoteEnvValue(value: string): string {
-  const v = value ?? '';
-  const unwrapped = v.length >= 2 && v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v;
-  return `"${unwrapped}"`;
+  let v = value ?? '';
+  if (
+    v.length >= 2 &&
+    ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))
+  ) {
+    v = v.slice(1, -1);
+  }
+  return `'${v.replace(/'/g, "'\\''")}'`;
 }
 
 export function writeCortextosEnv(agentDir: string, env: CtxEnv): void {
@@ -198,7 +209,9 @@ export function parseEnvFile(filePath: string): Record<string, string> {
       if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
         value = value.slice(1, -1);
       } else if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
-        value = value.slice(1, -1);
+        // Decode the POSIX `'\''` escape that writeCortextosEnv emits for a
+        // literal single quote inside a single-quoted value.
+        value = value.slice(1, -1).replace(/'\\''/g, "'");
       } else {
         // Unquoted: strip inline comments starting with ' #'
         const hashIdx = value.indexOf(' #');
