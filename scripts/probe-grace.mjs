@@ -41,8 +41,11 @@ export async function probeUntilUpOrTimeout({
   if (last.up) return last;
 
   // Then re-probe on an interval until the tunnel comes up or the grace expires.
-  while (now() < deadline) {
-    await sleep(intervalMs);
+  // Clamp each sleep to the remaining time so the TOTAL post-heal wait never
+  // exceeds maxWaitMs (the advertised hard upper bound) for any interval/delay
+  // config — the final probe still lands exactly at the deadline.
+  for (let remaining = deadline - now(); remaining > 0; remaining = deadline - now()) {
+    await sleep(Math.min(intervalMs, remaining));
     last = await probe();
     if (last.up) return last;
   }

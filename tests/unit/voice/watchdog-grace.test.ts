@@ -64,11 +64,37 @@ describe('probeUntilUpOrTimeout (voice watchdog post-heal grace)', () => {
     const res = await probeUntilUpOrTimeout({ probe, ...OPTS, sleep: clk.sleep, now: clk.now });
     expect(res.up).toBe(false);
     expect(res.status).toBe('timeout');
-    // total post-heal wait is bounded (real outage not masked for long)
-    expect(clk.elapsed()).toBeLessThanOrEqual(OPTS.maxWaitMs + OPTS.intervalMs);
+    // total post-heal wait is HARD-bounded by maxWaitMs (real outage not masked
+    // beyond the cap) — no interval-overshoot slack.
+    expect(clk.elapsed()).toBeLessThanOrEqual(OPTS.maxWaitMs);
     // a few polls, never an unbounded loop
     expect(calls).toBeGreaterThanOrEqual(2);
     expect(calls).toBeLessThanOrEqual(8);
+  });
+
+  it('stays within maxWaitMs for a NON-divisible interval (sustained down)', async () => {
+    const clk = fakeClock();
+    let calls = 0;
+    const probe = async (): Promise<ProbeResult> => { calls += 1; return { up: false, status: 503 }; };
+    // 25000 initial + 10000 interval does NOT divide 50000 evenly -> would
+    // overshoot to 55000 without the deadline clamp.
+    const res = await probeUntilUpOrTimeout({
+      probe, initialDelayMs: 25000, intervalMs: 10000, maxWaitMs: 50000, sleep: clk.sleep, now: clk.now,
+    });
+    expect(res.up).toBe(false);
+    expect(clk.elapsed()).toBeLessThanOrEqual(50000); // clamped, not 55000
+  });
+
+  it('clamps when initialDelayMs exceeds maxWaitMs (single probe at the cap)', async () => {
+    const clk = fakeClock();
+    let calls = 0;
+    const probe = async (): Promise<ProbeResult> => { calls += 1; return { up: false, status: 504 }; };
+    const res = await probeUntilUpOrTimeout({
+      probe, initialDelayMs: 100000, intervalMs: 5000, maxWaitMs: 50000, sleep: clk.sleep, now: clk.now,
+    });
+    expect(res.up).toBe(false);
+    expect(clk.elapsed()).toBeLessThanOrEqual(50000); // initial wait clamped to the cap
+    expect(calls).toBe(1); // no time left for further polls
   });
 
   it('recognises an up that lands on the very last poll of the window', async () => {
