@@ -139,16 +139,32 @@ export function resolveEnv(overrides?: Partial<CtxEnv>): CtxEnv {
  * Write .cortextos-env file for backward compatibility with bash bus scripts.
  * Per D6: maintain this pattern.
  */
+/**
+ * Double-quote a value for the .cortextos-env file. This file is `source`d by
+ * the bash bus scripts (bus/_ctx-env.sh), and bash strips backslashes from an
+ * UNQUOTED Windows path (`CTX_ROOT=C:\Users\steve\.cortextos\default` becomes
+ * `C:Userssteve.cortextosdefault` because \U \s \. \d read as escape sequences).
+ * Inside double quotes bash treats `\` as literal except before $ ` " \ newline,
+ * so a Windows drive path is preserved. parseEnvFile() strips the surrounding
+ * quotes again on the Node read path, so this is transparent there.
+ * Idempotent: an already-double-quoted value is not double-wrapped.
+ */
+function quoteEnvValue(value: string): string {
+  const v = value ?? '';
+  const unwrapped = v.length >= 2 && v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v;
+  return `"${unwrapped}"`;
+}
+
 export function writeCortextosEnv(agentDir: string, env: CtxEnv): void {
   ensureDir(agentDir);
   const content = [
-    `CTX_INSTANCE_ID=${env.instanceId}`,
-    `CTX_ROOT=${env.ctxRoot}`,
-    `CTX_FRAMEWORK_ROOT=${env.frameworkRoot}`,
-    `CTX_AGENT_NAME=${env.agentName}`,
-    `CTX_ORG=${env.org}`,
-    `CTX_AGENT_DIR=${env.agentDir}`,
-    `CTX_PROJECT_ROOT=${env.projectRoot}`,
+    `CTX_INSTANCE_ID=${quoteEnvValue(env.instanceId)}`,
+    `CTX_ROOT=${quoteEnvValue(env.ctxRoot)}`,
+    `CTX_FRAMEWORK_ROOT=${quoteEnvValue(env.frameworkRoot)}`,
+    `CTX_AGENT_NAME=${quoteEnvValue(env.agentName)}`,
+    `CTX_ORG=${quoteEnvValue(env.org)}`,
+    `CTX_AGENT_DIR=${quoteEnvValue(env.agentDir)}`,
+    `CTX_PROJECT_ROOT=${quoteEnvValue(env.projectRoot)}`,
   ].join('\n');
 
   writeFileSync(join(agentDir, '.cortextos-env'), content + '\n', 'utf-8');
