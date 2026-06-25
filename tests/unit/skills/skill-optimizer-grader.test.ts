@@ -78,6 +78,21 @@ describe('skill-optimizer grader — gate still has teeth after hardening', () =
     // A clean operational run is not a no-ship.
     expect(h.gate).not.toBe('NO_SHIP');
   });
+
+  it('finding #5: a cron/user prompt naming the skill + a SKILL.md path does NOT grant engagement credit when the agent does nothing', () => {
+    // prompt-masking.jsonl: the injected cron prompt says "Read
+    // .claude/skills/theta-wave/SKILL.md" and names memory/status.md + report.json,
+    // but the agent only replies "No response requested." Engagement signals are
+    // computed over AGENT OUTPUT only, so the prompt grants NONE of them — a
+    // do-nothing control can no longer score its way toward SHIP on prompt text.
+    const h = grade('theta-wave', 'prompt-masking.jsonl');
+    const f = h.transcripts[0].facts;
+    expect(f.mentionsSkill).toBe(false);   // skill name appears only in the prompt
+    expect(f.readSkill).toBe(false);       // "SKILL.md" appears only in the prompt
+    expect(f.fileReferences).toBe(false);  // .md/.json paths appear only in the prompt
+    // A do-nothing run must NOT be a ship candidate.
+    expect(h.gate).not.toBe('SHIP_CANDIDATE');
+  });
 });
 
 // Tokenizer rework discrimination matrix (codex P1s + aurex coverage). The
