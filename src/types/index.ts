@@ -189,6 +189,23 @@ export interface AgentConfig {
   ctx_warning_threshold?: number;
   /** Context window % at which to inject handoff prompt and hard-restart. Default: 80. */
   ctx_handoff_threshold?: number;
+  /** Enable daemon inject-vs-output liveness watchdog. Default: true. */
+  liveness_enabled?: boolean;
+  /**
+   * Silence threshold after last output before an injected-but-silent agent can
+   * be considered frozen. Default: 1200000.
+   *
+   * Note: the watchdog is inject-gated. If an agent emits once after an inject
+   * and then freezes, detection re-arms on the next inject; worst-case latency
+   * is time-to-next-inject + this threshold. Durable queues keep prompts safe.
+   */
+  liveness_threshold_ms?: number;
+  /** Minimum delay between liveness restarts for the same agent. Default: 1800000. */
+  liveness_cooldown_ms?: number;
+  /** Max liveness restarts per hour for the same agent before alert-only escalation. Default: 2. */
+  liveness_max_restarts_hour?: number;
+  /** Grace after spawn during which liveness watchdog will not restart. Default: 300000. */
+  liveness_post_spawn_grace_ms?: number;
   /**
    * Fallback context window cap (tokens) for codex-app-server agents when the
    * server's `thread/tokenUsage/updated` event reports `modelContextWindow=null`.

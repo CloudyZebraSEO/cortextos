@@ -17,6 +17,17 @@ type LogFn = (msg: string) => void;
 
 type PendingInboundMessage = { formatted: string; ackIds: string[]; dedupKey?: string; pid?: string };
 type InjectResult = { ok: true } | { ok: false; code: 'NOT_RUNNING' | 'DEDUPED'; message: string };
+type LivenessOutputCursor = {
+  stdoutSize: number;
+  outboundSize: number;
+  idleFlagMs: number;
+};
+export type InjectionOutputSnapshot = {
+  agentName: string;
+  lastInjectAt: number;
+  lastOutputAt: number;
+  injectsSinceLastOutput: number;
+};
 
 const HELD_INBOUND_ALERT_CYCLES = 60;
 const DEDUP_STORE_VERSION = '# cortextos-fastchecker-dedup:v2-delivery-id';
@@ -104,6 +115,10 @@ export class FastChecker {
 
   // Idle-session heartbeat watchdog
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private livenessOutputCursor: LivenessOutputCursor = { stdoutSize: 0, outboundSize: 0, idleFlagMs: 0 };
+  private lastInjectAt: number = 0;
+  private lastOutputAt: number = 0;
+  private injectsSinceLastOutput: number = 0;
 
   // Context monitor state
   private ctxConfigMtime: number = 0;
@@ -151,6 +166,8 @@ export class FastChecker {
     // restart or it is lost).
     this.pendingCronFilePath = join(paths.stateDir, '.pending-cron.jsonl');
     this.loadPendingCron();
+
+    this.resetLivenessOutputCursor();
   }
 
   /**
@@ -481,6 +498,7 @@ export class FastChecker {
         if (injected.ok && hasTelegramMessage) {
           this.lastMessageInjectedAt = Date.now();
         }
+        if (injected.ok) this.recordInboundInject();
       } else if (injected.code === 'NOT_RUNNING') {
         // Re-queue non-inbox traffic (no ackIds) into the correct queue by pid prefix —
         // cron prompts must go back to the cron queue, NOT the Telegram queue, or they
@@ -517,6 +535,80 @@ export class FastChecker {
       return agentWithDetailed.injectMessageDetailed(messageBlock, dedupKey);
     }
     return this.agent.injectMessage(messageBlock) ? { ok: true } : { ok: false, code: 'NOT_RUNNING', message: 'legacy injectMessage returned false' };
+  }
+
+  private getFileSize(filePath: string): number {
+    try {
+      return existsSync(filePath) ? statSync(filePath).size : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private readIdleFlagMs(): number {
+    const flagPath = join(this.paths.stateDir, 'last_idle.flag');
+    try {
+      if (!existsSync(flagPath)) return 0;
+      const parsed = parseInt(readFileSync(flagPath, 'utf-8').trim(), 10);
+      return Number.isFinite(parsed) ? parsed * 1000 : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private resetLivenessOutputCursor(now = Date.now()): void {
+    this.livenessOutputCursor = {
+      stdoutSize: this.getFileSize(join(this.paths.logDir, 'stdout.log')),
+      outboundSize: this.getFileSize(join(this.paths.logDir, 'outbound-messages.jsonl')),
+      idleFlagMs: this.readIdleFlagMs(),
+    };
+    this.lastOutputAt = now;
+  }
+
+  private readOutputCursor(): LivenessOutputCursor {
+    return {
+      stdoutSize: this.getFileSize(join(this.paths.logDir, 'stdout.log')),
+      outboundSize: this.getFileSize(join(this.paths.logDir, 'outbound-messages.jsonl')),
+      idleFlagMs: this.readIdleFlagMs(),
+    };
+  }
+
+  private refreshLivenessOutput(now = Date.now()): void {
+    const next = this.readOutputCursor();
+    const advanced =
+      next.stdoutSize > this.livenessOutputCursor.stdoutSize ||
+      next.outboundSize > this.livenessOutputCursor.outboundSize ||
+      next.idleFlagMs > this.livenessOutputCursor.idleFlagMs;
+
+    this.livenessOutputCursor = next;
+    if (!advanced) return;
+
+    this.lastOutputAt = Math.max(now, next.idleFlagMs);
+    this.injectsSinceLastOutput = 0;
+  }
+
+  private recordInboundInject(now = Date.now()): void {
+    this.refreshLivenessOutput(now);
+    this.lastInjectAt = Math.max(now, this.lastOutputAt + 1);
+    this.injectsSinceLastOutput += 1;
+  }
+
+  /**
+   * Trigger-agnostic liveness signal for the daemon watchdog.
+   *
+   * A successful FastChecker injection advances `lastInjectAt`; downstream
+   * evidence (PTY stdout, outbound Telegram, or idle hook) advances
+   * `lastOutputAt`. AgentManager owns the pure frozen predicate and restart
+   * guardrails because it also owns agent config and lifecycle actions.
+   */
+  getInjectionOutputSnapshot(now = Date.now()): InjectionOutputSnapshot {
+    this.refreshLivenessOutput(now);
+    return {
+      agentName: this.agent.name,
+      lastInjectAt: this.lastInjectAt,
+      lastOutputAt: this.lastOutputAt,
+      injectsSinceLastOutput: this.injectsSinceLastOutput,
+    };
   }
 
   private countPendingInboxMessages(): number {

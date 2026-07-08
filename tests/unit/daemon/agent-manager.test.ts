@@ -1,8 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { homedir, tmpdir } from 'os';
-import { buildReplyContext } from '../../../src/daemon/agent-manager.js';
+import {
+  DEFAULT_LIVENESS_MAX_RESTARTS_HOUR,
+  DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS,
+  DEFAULT_LIVENESS_THRESHOLD_MS,
+  buildReplyContext,
+  isAgentLivenessTimerStale,
+} from '../../../src/daemon/agent-manager.js';
 
 const mockRuntime = vi.hoisted(() => ({
   checkers: [] as Array<{
@@ -954,5 +960,240 @@ describe('AgentManager Telegram poller watchdog', () => {
     await flushWatchdogExit();
 
     expect(exitSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('AgentManager inject-output liveness watchdog', () => {
+  let testDir: string;
+  let ctxRoot: string;
+  let frameworkRoot: string;
+  let am: InstanceType<typeof AgentManager>;
+  const now = new Date('2026-07-08T18:00:00Z').getTime();
+
+  function runningProcess(
+    config: Record<string, unknown> = {},
+    sessionStart = now - DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS - 1,
+    pid = 999_999,
+  ) {
+    return {
+      getStatus: () => ({ status: 'running', pid }),
+      getConfig: () => config,
+      getSessionStartTime: () => sessionStart,
+    } as any;
+  }
+
+  function stoppedProcess(config: Record<string, unknown> = {}) {
+    return {
+      getStatus: () => ({ status: 'stopped' }),
+      getConfig: () => config,
+      getSessionStartTime: () => now - DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS - 1,
+    } as any;
+  }
+
+  function checkerSnapshot(
+    snapshot: Record<string, unknown> = {},
+    agentName = 'alice',
+  ) {
+    return {
+      getInjectionOutputSnapshot: vi.fn().mockReturnValue({
+        agentName,
+        lastInjectAt: now - 60_000,
+        lastOutputAt: now - DEFAULT_LIVENESS_THRESHOLD_MS - 1,
+        injectsSinceLastOutput: 1,
+        ...snapshot,
+      }),
+    };
+  }
+
+  async function flushRestart() {
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  beforeEach(() => {
+    testDir = mkdtempSync(join(tmpdir(), 'cortextos-am-inject-watchdog-'));
+    ctxRoot = join(testDir, 'instance');
+    frameworkRoot = join(testDir, 'framework');
+    mkdirSync(join(ctxRoot, 'state'), { recursive: true });
+    am = new AgentManager('test-instance', ctxRoot, frameworkRoot, 'acme');
+    (am as any).detectBusyChildProcess = vi.fn().mockReturnValue({ busy: false, childCount: 0, pids: [] });
+    (am as any).telegramWatchdogTimer && clearInterval((am as any).telegramWatchdogTimer);
+    (am as any).telegramWatchdogTimer = undefined;
+  });
+
+  afterEach(() => {
+    rmSync(testDir, { recursive: true, force: true });
+  });
+
+  it('pure timer predicate requires inject after output AND silence beyond threshold', () => {
+    const stale = isAgentLivenessTimerStale(
+      { lastInjectAt: now - 1_000, lastOutputAt: now - DEFAULT_LIVENESS_THRESHOLD_MS - 1 },
+      now,
+      DEFAULT_LIVENESS_THRESHOLD_MS,
+    );
+    expect(stale).toMatchObject({ frozen: true, silentMs: DEFAULT_LIVENESS_THRESHOLD_MS + 1 });
+
+    expect(isAgentLivenessTimerStale(
+      { lastInjectAt: now - DEFAULT_LIVENESS_THRESHOLD_MS - 2, lastOutputAt: now - DEFAULT_LIVENESS_THRESHOLD_MS - 1 },
+      now,
+      DEFAULT_LIVENESS_THRESHOLD_MS,
+    ).frozen).toBe(false);
+
+    expect(isAgentLivenessTimerStale(
+      { lastInjectAt: now - 1_000, lastOutputAt: now - DEFAULT_LIVENESS_THRESHOLD_MS },
+      now,
+      DEFAULT_LIVENESS_THRESHOLD_MS,
+    ).frozen).toBe(false);
+  });
+
+  it('soft-restarts the affected agent only after sustained frozen reads', async () => {
+    const restartSpy = vi.fn().mockResolvedValue(undefined);
+    (am as any).restartAgent = restartSpy;
+    (am as any).agents.set('alice', {
+      process: runningProcess(),
+      checker: checkerSnapshot(),
+    });
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+    expect(restartSpy).not.toHaveBeenCalled();
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+
+    expect(restartSpy).toHaveBeenCalledWith('alice');
+    const aurexInbox = join(ctxRoot, 'inbox', 'aurex');
+    const messages = readdirSync(aurexInbox).map(f => readFileSync(join(aurexInbox, f), 'utf-8'));
+    expect(messages.join('\n')).toContain('[liveness] alice frozen');
+    expect(messages.join('\n')).toContain('auto-restarting (soft/--continue)');
+    const eventDir = join(ctxRoot, 'orgs', 'acme', 'analytics', 'events', 'alice');
+    expect(existsSync(eventDir)).toBe(true);
+    const state = JSON.parse(readFileSync(join(ctxRoot, 'state', 'agent-liveness-watchdog.json'), 'utf-8'));
+    expect(state.alice.restarts).toHaveLength(1);
+    expect(state.alice.restarts[0].reason).toContain('inject-output-stale:alice');
+  });
+
+  it('does not restart stopped agents with stale inject-output probes', async () => {
+    const restartSpy = vi.fn().mockResolvedValue(undefined);
+    (am as any).restartAgent = restartSpy;
+    (am as any).agents.set('alice', {
+      process: stoppedProcess(),
+      checker: checkerSnapshot(),
+    });
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+
+    expect(restartSpy).not.toHaveBeenCalled();
+  });
+
+  it('respects the persisted per-agent restart rate limit', async () => {
+    writeFileSync(
+      join(ctxRoot, 'state', 'agent-liveness-watchdog.json'),
+      JSON.stringify({ alice: { restarts: [{ ts: now - 60_000, reason: 'previous' }] } }),
+    );
+    const restartSpy = vi.fn().mockResolvedValue(undefined);
+    (am as any).restartAgent = restartSpy;
+    (am as any).agents.set('alice', {
+      process: runningProcess(),
+      checker: checkerSnapshot(),
+    });
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+
+    expect(restartSpy).not.toHaveBeenCalled();
+    const aurexInbox = join(ctxRoot, 'inbox', 'aurex');
+    const messages = readdirSync(aurexInbox).map(f => readFileSync(join(aurexInbox, f), 'utf-8'));
+    expect(messages.join('\n')).toContain('restart cooldown active');
+  });
+
+  it('suppresses restart when the frozen agent has a busy child process', async () => {
+    const restartSpy = vi.fn().mockResolvedValue(undefined);
+    (am as any).restartAgent = restartSpy;
+    (am as any).detectBusyChildProcess = vi.fn().mockReturnValue({
+      busy: true,
+      childCount: 1,
+      pids: [4242],
+      reason: 'descendant process(es) still running: 4242',
+    });
+    (am as any).agents.set('alice', {
+      process: runningProcess({}, now - DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS - 1, 1234),
+      checker: checkerSnapshot(),
+    });
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+
+    expect(restartSpy).not.toHaveBeenCalled();
+    const aurexInbox = join(ctxRoot, 'inbox', 'aurex');
+    const messages = readdirSync(aurexInbox).map(f => readFileSync(join(aurexInbox, f), 'utf-8'));
+    expect(messages.join('\n')).toContain('child process activity is present or unknown');
+    expect(messages.join('\n')).toContain('alert-only, no restart');
+    expect(existsSync(join(ctxRoot, 'state', 'agent-liveness-watchdog.json'))).toBe(false);
+  });
+
+  it('fails safe to busy when the process tree cannot be probed', () => {
+    (am as any).detectBusyChildProcess = (AgentManager.prototype as any).detectBusyChildProcess.bind(am);
+    (am as any).readProcessParentRows = vi.fn().mockReturnValue(null);
+    expect((am as any).detectBusyChildProcess(1234)).toMatchObject({
+      busy: true,
+      reason: 'process-tree probe failed; fail-safe busy',
+    });
+    expect((am as any).detectBusyChildProcess(undefined)).toMatchObject({
+      busy: true,
+      reason: 'agent PTY pid unavailable; process-tree state unknown',
+    });
+  });
+
+  it('honors restart budget and escalates alert-only when exhausted', async () => {
+    writeFileSync(
+      join(ctxRoot, 'state', 'agent-liveness-watchdog.json'),
+      JSON.stringify({
+        alice: {
+          restarts: [
+            { ts: now - 120_000, reason: 'previous-1' },
+            { ts: now - 60_000, reason: 'previous-2' },
+          ],
+        },
+      }),
+    );
+    const restartSpy = vi.fn().mockResolvedValue(undefined);
+    (am as any).restartAgent = restartSpy;
+    (am as any).agents.set('alice', {
+      process: runningProcess({ liveness_cooldown_ms: 1, liveness_max_restarts_hour: DEFAULT_LIVENESS_MAX_RESTARTS_HOUR }),
+      checker: checkerSnapshot(),
+    });
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+
+    expect(restartSpy).not.toHaveBeenCalled();
+    const aurexInbox = join(ctxRoot, 'inbox', 'aurex');
+    const messages = readdirSync(aurexInbox).map(f => readFileSync(join(aurexInbox, f), 'utf-8'));
+    expect(messages.join('\n')).toContain('restart budget exhausted');
+  });
+
+  it('skips when liveness is disabled or inside post-spawn grace', async () => {
+    const restartSpy = vi.fn().mockResolvedValue(undefined);
+    (am as any).restartAgent = restartSpy;
+    (am as any).agents.set('disabled', {
+      process: runningProcess({ liveness_enabled: false }),
+      checker: checkerSnapshot({}, 'disabled'),
+    });
+    (am as any).agents.set('young', {
+      process: runningProcess({}, now - DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS + 1),
+      checker: checkerSnapshot({}, 'young'),
+    });
+
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    (am as any).checkAgentInjectionOutputLiveness(now);
+    await flushRestart();
+
+    expect(restartSpy).not.toHaveBeenCalled();
   });
 });

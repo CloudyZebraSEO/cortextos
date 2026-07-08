@@ -1,13 +1,16 @@
 import { readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, appendFileSync } from 'fs';
 import { join, relative } from 'path';
-import { homedir } from 'os';
+import { homedir, platform } from 'os';
+import { execFileSync } from 'child_process';
 import type { AgentConfig, AgentStatus, CtxEnv, BusPaths, WorkerStatus, TelegramCallbackQuery, TelegramMessage, TelegramMessageReaction } from '../types/index.js';
 import { AgentProcess } from './agent-process.js';
 import { WorkerProcess } from './worker-process.js';
-import { FastChecker } from './fast-checker.js';
+import { FastChecker, type InjectionOutputSnapshot } from './fast-checker.js';
 import { CronScheduler } from './cron-scheduler.js';
 import { migrateCronsForAgent } from './cron-migration.js';
 import type { CronDefinition } from '../types/index.js';
+import { sendMessage } from '../bus/message.js';
+import { logEvent } from '../bus/event.js';
 import { TelegramAPI } from '../telegram/api.js';
 import { TelegramPoller } from '../telegram/poller.js';
 import { atomicWriteSync } from '../utils/atomic.js';
@@ -27,6 +30,11 @@ const ESCALATE_AFTER_MS = 120_000;
 const DAEMON_SELF_RESTART_MS = 600_000;
 const WATCHDOG_INTERVAL_MS = 60_000;
 const SELF_RESTART_MIN_INTERVAL_MS = 1_800_000;
+export const DEFAULT_LIVENESS_THRESHOLD_MS = 1_200_000;
+export const DEFAULT_LIVENESS_COOLDOWN_MS = 1_800_000;
+export const DEFAULT_LIVENESS_MAX_RESTARTS_HOUR = 2;
+export const DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS = 300_000;
+const LIVENESS_RESTART_BUDGET_WINDOW_MS = 3_600_000;
 // FIX 3 restart-storm detector (Signals 1+2). Oscillation resets PM2's
 // consecutive-restart counter so it never goes errored — so we detect a storm
 // by TOTAL daemon births in a rolling window, independent of PM2.
@@ -80,6 +88,67 @@ interface ManagedAgentEntry {
   telegramChatId?: string;
 }
 
+export interface AgentLivenessConfig {
+  enabled: boolean;
+  thresholdMs: number;
+  cooldownMs: number;
+  maxRestartsHour: number;
+  postSpawnGraceMs: number;
+}
+
+export interface AgentLivenessTimerState {
+  frozen: boolean;
+  silentMs: number;
+}
+
+interface AgentLivenessRestartRecord {
+  ts: number;
+  reason: string;
+}
+
+interface AgentLivenessRestartState {
+  restarts: AgentLivenessRestartRecord[];
+}
+
+interface ProcessParentRow {
+  pid: number;
+  ppid: number;
+}
+
+export interface AgentLivenessBusyChildState {
+  busy: boolean;
+  childCount: number;
+  pids: number[];
+  reason?: string;
+}
+
+/**
+ * Timer half of the liveness gate.
+ *
+ * Gate 6 note: the threshold default is intentionally 20min. The daemon's
+ * existing in-process "active turn" window is 10min (FastChecker typing
+ * indicator), so one long model-only generation has a 2x margin before this
+ * timer half can even arm. Longer real work must be protected by the
+ * child-process discriminator below.
+ *
+ * Gate 7 known limitation: this probe is inject-gated. If an agent emits once
+ * after an inject and then freezes, the cursor re-baselines and detection is
+ * re-armed only by the next inject. Worst-case delay is therefore
+ * time-to-next-inject + liveness_threshold_ms; 7fe04b0 keeps buffered prompts
+ * durable, so the extra delay is non-destructive.
+ */
+export function isAgentLivenessTimerStale(
+  snapshot: Pick<InjectionOutputSnapshot, 'lastInjectAt' | 'lastOutputAt'>,
+  now: number,
+  thresholdMs: number,
+): AgentLivenessTimerState {
+  const silentMs = Math.max(0, now - snapshot.lastOutputAt);
+  return {
+    frozen: snapshot.lastInjectAt > snapshot.lastOutputAt && silentMs > thresholdMs,
+    silentMs,
+  };
+}
+
 function telegramBotId(token: string | undefined): string | undefined {
   const match = token?.match(/^(\d+):/);
   return match?.[1];
@@ -119,6 +188,10 @@ export class AgentManager {
   private org: string;
   private telegramWatchdogTimer?: ReturnType<typeof setInterval>;
   private exitProcess: (code: number) => never = (code) => process.exit(code);
+  private agentLivenessRestartsInFlight: Set<string> = new Set();
+  private agentLivenessFrozenReads: Map<string, number> = new Map();
+  private agentLivenessAlertedEpisodes: Set<string> = new Set();
+  private agentLivenessBusyChildAlertedEpisodes: Set<string> = new Set();
 
   // Set true at construction time if any agent in state/ has a stale
   // .daemon-crashed marker, meaning the previous daemon process died
@@ -151,6 +224,7 @@ export class AgentManager {
     if (this.telegramWatchdogTimer) return;
     this.telegramWatchdogTimer = setInterval(() => {
       this.checkTelegramPollerLiveness();
+      this.checkAgentInjectionOutputLiveness();
       this.logRssSample();
     }, WATCHDOG_INTERVAL_MS);
     this.telegramWatchdogTimer.unref?.();
@@ -197,6 +271,59 @@ export class AgentManager {
 
   private writeSelfRestartState(reason: string, staleAgents: string[], now: number): void {
     atomicWriteSync(this.selfRestartStatePath(), JSON.stringify({ ts: now, reason, staleAgents }, null, 2));
+  }
+
+  private agentLivenessRestartStatePath(): string {
+    return join(this.ctxRoot, 'state', 'agent-liveness-watchdog.json');
+  }
+
+  private readAgentLivenessRestartState(): Record<string, AgentLivenessRestartState> {
+    try {
+      const raw = readFileSync(this.agentLivenessRestartStatePath(), 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const state: Record<string, AgentLivenessRestartState> = {};
+      for (const [agentName, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        const maybeRestarts = (value as { restarts?: unknown }).restarts;
+        const restarts = Array.isArray(maybeRestarts)
+          ? maybeRestarts.filter((r): r is AgentLivenessRestartRecord =>
+            !!r &&
+            typeof r === 'object' &&
+            typeof (r as AgentLivenessRestartRecord).ts === 'number' &&
+            typeof (r as AgentLivenessRestartRecord).reason === 'string')
+          : [];
+        state[agentName] = { restarts };
+      }
+      return state;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeAgentLivenessRestartState(state: Record<string, AgentLivenessRestartState>): void {
+    atomicWriteSync(this.agentLivenessRestartStatePath(), JSON.stringify(state, null, 2));
+  }
+
+  private readLastAgentLivenessRestartAt(agentName: string): number {
+    const restarts = this.readAgentLivenessRestartState()[agentName]?.restarts ?? [];
+    return restarts.reduce((max, r) => Math.max(max, r.ts), 0);
+  }
+
+  private recentAgentLivenessRestartCount(agentName: string, now: number): number {
+    const restarts = this.readAgentLivenessRestartState()[agentName]?.restarts ?? [];
+    return restarts.filter(r => now - r.ts <= LIVENESS_RESTART_BUDGET_WINDOW_MS).length;
+  }
+
+  private writeAgentLivenessRestart(agentName: string, reason: string, now: number): void {
+    const state = this.readAgentLivenessRestartState();
+    const restarts = state[agentName]?.restarts ?? [];
+    state[agentName] = {
+      restarts: [...restarts, { ts: now, reason }]
+        .filter(r => now - r.ts <= LIVENESS_RESTART_BUDGET_WINDOW_MS)
+        .slice(-10),
+    };
+    this.writeAgentLivenessRestartState(state);
   }
 
   private createPollerLiveness(now = Date.now()): PollerLiveness {
@@ -320,6 +447,254 @@ export class AgentManager {
       ),
       new Promise((resolve) => setTimeout(resolve, ALERT_BEFORE_EXIT_MS)),
     ]).finally(() => this.exitProcess(1));
+  }
+
+  private numberConfig(value: unknown, fallback: number): number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+  }
+
+  private getAgentLivenessConfig(entry: ManagedAgentEntry): AgentLivenessConfig {
+    const config = entry.process.getConfig?.() ?? {};
+    return {
+      enabled: config.liveness_enabled !== false,
+      thresholdMs: this.numberConfig(config.liveness_threshold_ms, DEFAULT_LIVENESS_THRESHOLD_MS),
+      cooldownMs: this.numberConfig(config.liveness_cooldown_ms, DEFAULT_LIVENESS_COOLDOWN_MS),
+      maxRestartsHour: Math.max(
+        0,
+        Math.floor(this.numberConfig(config.liveness_max_restarts_hour, DEFAULT_LIVENESS_MAX_RESTARTS_HOUR)),
+      ),
+      postSpawnGraceMs: this.numberConfig(config.liveness_post_spawn_grace_ms, DEFAULT_LIVENESS_POST_SPAWN_GRACE_MS),
+    };
+  }
+
+  private formatInjectionOutputStaleReason(name: string, timerState: AgentLivenessTimerState, snapshot: InjectionOutputSnapshot): string {
+    return `inject-output-stale:${name}:${Math.ceil(timerState.silentMs / 1000)}s:${snapshot.injectsSinceLastOutput}injects`;
+  }
+
+  private busPathsFor(agentName: string): BusPaths {
+    const orgBase = join(this.ctxRoot, 'orgs', this.org);
+    return {
+      ctxRoot: this.ctxRoot,
+      inbox: join(this.ctxRoot, 'inbox', agentName),
+      inflight: join(this.ctxRoot, 'inflight', agentName),
+      processed: join(this.ctxRoot, 'processed', agentName),
+      logDir: join(this.ctxRoot, 'logs', agentName),
+      stateDir: join(this.ctxRoot, 'state', agentName),
+      taskDir: join(orgBase, 'tasks'),
+      approvalDir: join(orgBase, 'approvals'),
+      analyticsDir: join(orgBase, 'analytics'),
+      deliverablesDir: join(orgBase, 'deliverables'),
+    };
+  }
+
+  private alertOrchestrator(message: string): void {
+    try {
+      const paths = this.busPathsFor('daemon');
+      sendMessage(paths, 'daemon', 'aurex', 'high', message);
+    } catch (err) {
+      console.error(`[agent-manager] Failed to alert aurex for liveness watchdog: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private logLivenessEvent(agentName: string, event: string, metadata: Record<string, unknown>): void {
+    try {
+      const paths = this.busPathsFor(agentName);
+      logEvent(paths, agentName, this.org, 'action', event, 'warning', metadata);
+    } catch (err) {
+      console.error(`[agent-manager] Failed to log liveness event for ${agentName}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private resetAgentLivenessEpisode(name: string): void {
+    this.agentLivenessFrozenReads.delete(name);
+    this.agentLivenessAlertedEpisodes.delete(name);
+    this.agentLivenessBusyChildAlertedEpisodes.delete(name);
+  }
+
+  private readProcessParentRows(): ProcessParentRow[] | null {
+    try {
+      if (platform() === 'win32') {
+        const raw = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-Command',
+            'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress',
+          ],
+          { encoding: 'utf-8', timeout: 5000, windowsHide: true },
+        );
+        const parsed = JSON.parse(raw);
+        const rows = Array.isArray(parsed) ? parsed : [parsed];
+        return rows
+          .map((row: { ProcessId?: unknown; ParentProcessId?: unknown }) => ({
+            pid: Number(row.ProcessId),
+            ppid: Number(row.ParentProcessId),
+          }))
+          .filter(row => Number.isFinite(row.pid) && Number.isFinite(row.ppid) && row.pid > 0);
+      }
+
+      const raw = execFileSync('ps', ['-eo', 'pid=,ppid='], {
+        encoding: 'utf-8',
+        timeout: 5000,
+        windowsHide: true,
+      });
+      return raw
+        .split('\n')
+        .map(line => line.trim().split(/\s+/).map(Number))
+        .filter(parts => parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]))
+        .map(([pid, ppid]) => ({ pid, ppid }));
+    } catch (err) {
+      console.error(`[agent-manager] Failed to read process tree for liveness busy-child check: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  private detectBusyChildProcess(rootPid: number | undefined): AgentLivenessBusyChildState {
+    if (!rootPid || !Number.isFinite(rootPid) || rootPid <= 0) {
+      return {
+        busy: true,
+        childCount: 0,
+        pids: [],
+        reason: 'agent PTY pid unavailable; process-tree state unknown',
+      };
+    }
+
+    const childrenByParent = new Map<number, number[]>();
+    const rows = this.readProcessParentRows();
+    if (!rows) {
+      return {
+        busy: true,
+        childCount: 0,
+        pids: [],
+        reason: 'process-tree probe failed; fail-safe busy',
+      };
+    }
+
+    for (const row of rows) {
+      const children = childrenByParent.get(row.ppid) ?? [];
+      children.push(row.pid);
+      childrenByParent.set(row.ppid, children);
+    }
+
+    const descendants: number[] = [];
+    const stack = [...(childrenByParent.get(rootPid) ?? [])];
+    const seen = new Set<number>();
+    while (stack.length > 0) {
+      const pid = stack.pop()!;
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      descendants.push(pid);
+      stack.push(...(childrenByParent.get(pid) ?? []));
+    }
+
+    return {
+      busy: descendants.length > 0,
+      childCount: descendants.length,
+      pids: descendants.slice(0, 10),
+      reason: descendants.length > 0
+        ? `descendant process(es) still running: ${descendants.slice(0, 10).join(',')}`
+        : undefined,
+    };
+  }
+
+  private checkAgentInjectionOutputLiveness(now = Date.now()): void {
+    for (const [name, entry] of this.agents) {
+      if (!this.isEntryRunning(entry)) {
+        this.resetAgentLivenessEpisode(name);
+        continue;
+      }
+
+      const config = this.getAgentLivenessConfig(entry);
+      if (!config.enabled || entry.process.getConfig?.().enabled === false) {
+        this.resetAgentLivenessEpisode(name);
+        continue;
+      }
+      if (this.agentLivenessRestartsInFlight.has(name) || this.stoppingAgents.has(name)) continue;
+
+      const sessionStart = entry.process.getSessionStartTime?.();
+      if (typeof sessionStart === 'number' && now - sessionStart < config.postSpawnGraceMs) {
+        this.resetAgentLivenessEpisode(name);
+        continue;
+      }
+
+      const snapshot = entry.checker.getInjectionOutputSnapshot(now);
+      const timerState = isAgentLivenessTimerStale(snapshot, now, config.thresholdMs);
+      if (!timerState.frozen) {
+        this.resetAgentLivenessEpisode(name);
+        continue;
+      }
+
+      const frozenReads = (this.agentLivenessFrozenReads.get(name) ?? 0) + 1;
+      this.agentLivenessFrozenReads.set(name, frozenReads);
+      if (frozenReads < 2) continue;
+
+      const reason = this.formatInjectionOutputStaleReason(name, timerState, snapshot);
+      if (this.agentLivenessAlertedEpisodes.has(name)) continue;
+
+      const busyChild = this.detectBusyChildProcess(entry.process.getStatus().pid);
+      // Gate 1 discriminator lives as a suppression path rather than being
+      // folded into the timer predicate. This preserves telemetry for
+      // "timer tripped but the agent was busy" false-positive candidates.
+      if (busyChild.busy) {
+        console.error(`[agent-manager] Agent liveness watchdog suppressing restart for ${name}: ${reason}; ${busyChild.reason}`);
+        if (!this.agentLivenessBusyChildAlertedEpisodes.has(name)) {
+          this.alertOrchestrator(
+            `[liveness] ${name} frozen timer tripped — no output ${Math.ceil(timerState.silentMs / 60000)}min after ${snapshot.injectsSinceLastOutput} injects, but child process activity is present or unknown (${busyChild.childCount} descendant process(es)); alert-only, no restart.`,
+          );
+          this.logLivenessEvent(name, 'agent_liveness_busy_child', {
+            reason,
+            silent_ms: timerState.silentMs,
+            injects: snapshot.injectsSinceLastOutput,
+            child_count: busyChild.childCount,
+            child_pids: busyChild.pids,
+            child_reason: busyChild.reason,
+          });
+          this.agentLivenessBusyChildAlertedEpisodes.add(name);
+        }
+        continue;
+      }
+
+      const lastRestartAt = this.readLastAgentLivenessRestartAt(name);
+      if (now - lastRestartAt < config.cooldownMs) {
+        const remainingMs = config.cooldownMs - (now - lastRestartAt);
+        console.error(
+          `[agent-manager] Agent liveness watchdog would restart ${name} for ${reason}, but cooldown is active for ${Math.ceil(remainingMs / 1000)}s`,
+        );
+        this.alertOrchestrator(
+          `[liveness] ${name} frozen — no output ${Math.ceil(timerState.silentMs / 60000)}min after ${snapshot.injectsSinceLastOutput} injects; restart cooldown active for ${Math.ceil(remainingMs / 60000)}min.`,
+        );
+        this.logLivenessEvent(name, 'agent_liveness_cooldown', { reason, silent_ms: timerState.silentMs, injects: snapshot.injectsSinceLastOutput, remaining_ms: remainingMs });
+        this.agentLivenessAlertedEpisodes.add(name);
+        continue;
+      }
+
+      const recentRestarts = this.recentAgentLivenessRestartCount(name, now);
+      if (recentRestarts >= config.maxRestartsHour) {
+        console.error(`[agent-manager] Agent liveness watchdog budget exhausted for ${name}: ${reason}`);
+        this.alertOrchestrator(
+          `[liveness] ${name} frozen — no output ${Math.ceil(timerState.silentMs / 60000)}min after ${snapshot.injectsSinceLastOutput} injects; restart budget exhausted (${recentRestarts}/${config.maxRestartsHour} in 1h). Escalate; no restart-loop.`,
+        );
+        this.logLivenessEvent(name, 'agent_liveness_budget_exhausted', { reason, silent_ms: timerState.silentMs, injects: snapshot.injectsSinceLastOutput, recent_restarts: recentRestarts, max_restarts_hour: config.maxRestartsHour });
+        this.agentLivenessAlertedEpisodes.add(name);
+        continue;
+      }
+
+      this.writeAgentLivenessRestart(name, reason, now);
+      this.agentLivenessRestartsInFlight.add(name);
+      this.agentLivenessAlertedEpisodes.add(name);
+      console.error(`[agent-manager] Agent liveness watchdog soft-restarting ${name}: ${reason}`);
+      this.alertOrchestrator(
+        `[liveness] ${name} frozen — no output ${Math.ceil(timerState.silentMs / 60000)}min after ${snapshot.injectsSinceLastOutput} injects; auto-restarting (soft/--continue).`,
+      );
+      this.logLivenessEvent(name, 'agent_liveness_restart', { reason, silent_ms: timerState.silentMs, injects: snapshot.injectsSinceLastOutput, threshold_ms: config.thresholdMs });
+      this.restartAgent(name)
+        .catch((err) => {
+          console.error(`[agent-manager] Agent liveness watchdog failed to restart ${name}: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          this.agentLivenessRestartsInFlight.delete(name);
+        });
+    }
   }
 
   /**
