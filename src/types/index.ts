@@ -156,6 +156,12 @@ export interface EcosystemConfig {
 
 export interface AgentConfig {
   startup_delay?: number;
+  /**
+   * Optional V8 old-space cap, in MB, applied to the child agent runtime via
+   * NODE_OPTIONS=--max-old-space-size=<n>. Absent preserves current behavior.
+   * This is not an RSS cap; native heap and subprocesses can exceed it.
+   */
+  v8_heap_mb?: number;
   max_session_seconds?: number;
   max_crashes_per_day?: number;
   /**

@@ -124,4 +124,20 @@ describe('AgentPTY auth-token hardening (INCIDENT 2026-06-17)', () => {
     expect(log.mock.calls.some((c) => String(c[0]).includes('no OAuth token injected'))).toBe(true);
     log.mockRestore();
   });
+
+  it('applies a configured V8 heap cap without inheriting unrelated parent NODE_OPTIONS', async () => {
+    process.env.NODE_OPTIONS = '--max-old-space-size=9999 --trace-deprecation';
+    files[agentEnvPath] = 'BOT_TOKEN=bt\nNODE_OPTIONS=--trace-warnings --max_old_space_size=512\n';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const { pty, captured } = spawnWith();
+    (pty as any).config.v8_heap_mb = 1024;
+    await pty.spawn('fresh', 'PROMPT');
+
+    const env = captured[0].opts.env;
+    expect(env.NODE_OPTIONS).toBe('--trace-warnings --max-old-space-size=1024');
+    expect(env.NODE_OPTIONS).not.toContain('9999');
+    expect(log.mock.calls.some((c) => String(c[0]).includes('applied 1024 MB old-space cap'))).toBe(true);
+    log.mockRestore();
+  });
 });

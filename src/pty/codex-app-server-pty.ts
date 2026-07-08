@@ -12,6 +12,7 @@ import { ensureDir, atomicWriteSync } from '../utils/atomic.js';
 import { resolvePaths } from '../utils/paths.js';
 import { logEvent } from '../bus/event.js';
 import { WsUnixJsonRpcClient, type JsonRpcResponse, type RpcTarget } from '../utils/ws-unix-client.js';
+import { applyV8HeapCap } from './v8-heap-cap.js';
 
 interface IPty {
   pid: number;
@@ -1165,6 +1166,8 @@ export class CodexAppServerPTY {
       env['CTX_TIMEZONE'] = this._config.timezone;
       env['TZ'] = this._config.timezone;
     }
+
+    applyV8HeapCap(env, this._env.agentName, this._config.v8_heap_mb, 'codex-app-server');
 
     return env;
   }

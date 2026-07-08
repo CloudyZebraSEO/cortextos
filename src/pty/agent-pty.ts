@@ -11,6 +11,7 @@ import {
   assertChildAuthToken,
   redactToken,
 } from './auth-token.js';
+import { applyV8HeapCap } from './v8-heap-cap.js';
 
 // node-pty types
 interface IPty {
@@ -190,6 +191,8 @@ export class AgentPTY {
         `~/.claude/.credentials.json natively (rotation-proof).`,
       );
     }
+
+    applyV8HeapCap(ptyEnv, this.env.agentName, this.config.v8_heap_mb, this.config.runtime || 'claude-code');
 
     // Spawn the agent binary directly (no shell wrapper) — cross-platform, no shell escaping needed.
     // env is passed natively via node-pty options; no bash export commands required.

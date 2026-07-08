@@ -1498,6 +1498,21 @@ describe('CodexAppServerPTY Windows CSPRNG env hardening (buildEnv)', () => {
       expect(env.PATH).toBeDefined();
     }
   });
+
+  it('applies configured V8 heap cap while preserving Windows crypto env', () => {
+    mockPlatformValue = 'win32';
+    process.env.SystemRoot = 'C:\\Windows';
+    process.env.PATH = 'C:\\tools';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const env = callBuildEnv(new CodexAppServerPTY(mockEnv, { v8_heap_mb: 1536 }));
+
+    expect(env.NODE_OPTIONS).toBe('--max-old-space-size=1536');
+    expect(env.SystemRoot).toBe('C:\\Windows');
+    expect(env.PATH?.toLowerCase()).toContain('c:\\windows\\system32');
+    expect(log.mock.calls.some((c) => String(c[0]).includes('applied 1536 MB old-space cap'))).toBe(true);
+    log.mockRestore();
+  });
 });
 
 describe('CodexAppServerPTY resolveCodexBinary', () => {
