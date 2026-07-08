@@ -531,6 +531,50 @@ describe('FastChecker', () => {
       expect(agent.injectMessageDetailed.mock.calls[1][1]).toBe('telegram-update:9002');
     });
 
+    it('reports last inject after last output when a delivered prompt produces no output', async () => {
+      const agent = createMockAgent();
+      const checker = new FastChecker(agent, paths, '/tmp/framework');
+      checker.queueCronMessage('[CRON FIRED] heartbeat: ping\n');
+
+      await (checker as any).pollCycle();
+
+      const snapshot = checker.getInjectionOutputSnapshot();
+      expect(snapshot).toMatchObject({
+        agentName: 'test-agent',
+        injectsSinceLastOutput: 1,
+      });
+      expect(snapshot.lastInjectAt).toBeGreaterThan(snapshot.lastOutputAt);
+    });
+
+    it('advances last output and clears inject count when stdout grows after injection', async () => {
+      const agent = createMockAgent();
+      const checker = new FastChecker(agent, paths, '/tmp/framework');
+      const stdoutPath = join(paths.logDir, 'stdout.log');
+      writeFileSync(stdoutPath, 'before\n');
+      checker.queueCronMessage('[CRON FIRED] heartbeat: ping\n');
+      await (checker as any).pollCycle();
+
+      writeFileSync(stdoutPath, 'before\nafter\n');
+      const snapshot = checker.getInjectionOutputSnapshot(Date.now() + 1000);
+
+      expect(snapshot.injectsSinceLastOutput).toBe(0);
+      expect(snapshot.lastOutputAt).toBeGreaterThanOrEqual(snapshot.lastInjectAt);
+    });
+
+    it('advances last output and clears inject count when idle hook fires after injection', async () => {
+      const agent = createMockAgent();
+      const checker = new FastChecker(agent, paths, '/tmp/framework');
+      checker.queueCronMessage('[CRON FIRED] heartbeat: ping\n');
+      await (checker as any).pollCycle();
+
+      const probeInjectedAt = checker.getInjectionOutputSnapshot().lastInjectAt;
+      writeFileSync(join(paths.stateDir, 'last_idle.flag'), String(Math.floor((probeInjectedAt + 2000) / 1000)));
+      const snapshot = checker.getInjectionOutputSnapshot(probeInjectedAt + 3000);
+
+      expect(snapshot.injectsSinceLastOutput).toBe(0);
+      expect(snapshot.lastOutputAt).toBeGreaterThan(snapshot.lastInjectAt);
+    });
+
     it('versions the persistent dedup store and ignores legacy content-hash entries', () => {
       const legacyHash = createHash('sha256').update('telegram-update:9001').digest('hex');
       const dedupPath = join(paths.stateDir, '.message-dedup-hashes');
