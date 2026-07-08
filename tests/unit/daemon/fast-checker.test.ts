@@ -427,6 +427,60 @@ describe('FastChecker', () => {
       expect(existsSync(join(paths.processed, '2-1781320000000-from-atlas-msg1.json'))).toBe(true);
     });
 
+    it('REPRO (task_1782126296924): two crons firing the same instant BOTH deliver — neither is dropped', async () => {
+      // The bug: the old cron path injected directly into the PTY with no hold/re-queue,
+      // so when a */30 watchdog (:00) and a weekly cron (:00) fired the same instant,
+      // only one prompt landed. Routed through the durable cron queue, both deliver.
+      const agent = createMockAgent();
+      const checker = new FastChecker(agent, paths, '/tmp/framework');
+      checker.queueCronMessage('[CRON FIRED] voice-tunnel-watchdog: run\n');
+      checker.queueCronMessage('[CRON FIRED] experiment-code_merge_velocity: run loop\n');
+      (checker as any).lastMessageInjectedAt = Date.now(); // agent active (mid-turn)
+
+      // Background traffic holds while active — neither injected, neither dropped.
+      await (checker as any).pollCycle();
+      expect(agent.injectMessageDetailed).not.toHaveBeenCalled();
+      expect((checker as any).cronMessages).toHaveLength(2);
+
+      // Idle — BOTH cron prompts delivered in one block; none lost.
+      writeFileSync(join(paths.stateDir, 'last_idle.flag'), String(Math.floor(Date.now() / 1000) + 1));
+      await (checker as any).pollCycle();
+      expect(agent.injectMessageDetailed).toHaveBeenCalledTimes(1);
+      const block = agent.injectMessageDetailed.mock.calls[0][0];
+      expect(block).toContain('voice-tunnel-watchdog: run');
+      expect(block).toContain('experiment-code_merge_velocity: run loop');
+      expect((checker as any).cronMessages).toHaveLength(0);
+    });
+
+    it('re-queues a cron prompt to the CRON queue (not Telegram) when the agent is not running', async () => {
+      const agent = createMockAgent();
+      agent.injectMessageDetailed
+        .mockReturnValueOnce({ ok: false, code: 'NOT_RUNNING', message: 'agent stopped' })
+        .mockReturnValueOnce({ ok: true });
+      const checker = new FastChecker(agent, paths, '/tmp/framework');
+      checker.queueCronMessage('[CRON FIRED] heartbeat: ping\n');
+      writeFileSync(join(paths.stateDir, 'last_idle.flag'), String(Math.floor(Date.now() / 1000) + 1)); // idle
+
+      await (checker as any).pollCycle(); // NOT_RUNNING → re-queued
+      expect((checker as any).cronMessages).toHaveLength(1);   // back in cron queue
+      expect((checker as any).telegramMessages).toHaveLength(0); // NOT mis-routed to telegram
+
+      await (checker as any).pollCycle(); // redelivers
+      expect(agent.injectMessageDetailed).toHaveBeenCalledTimes(2);
+      expect(agent.injectMessageDetailed.mock.calls[1][0]).toContain('heartbeat: ping');
+      expect((checker as any).cronMessages).toHaveLength(0);
+    });
+
+    it('persists cron prompts durably and recovers them on a fresh checker (restart-safe)', () => {
+      const checker = new FastChecker(createMockAgent(), paths, '/tmp/framework');
+      checker.queueCronMessage('[CRON FIRED] durable-cron: x\n');
+      expect(existsSync(join(paths.stateDir, '.pending-cron.jsonl'))).toBe(true);
+      // Simulated restart: a fresh checker reloads the not-yet-injected cron prompt.
+      const checker2 = new FastChecker(createMockAgent(), paths, '/tmp/framework');
+      expect((checker2 as any).cronMessages).toHaveLength(1);
+      expect((checker2 as any).cronMessages[0].formatted).toContain('durable-cron: x');
+    });
+
     it('preserves FIFO ordering across NOT_RUNNING retry', async () => {
       const agent = createMockAgent();
       agent.injectMessageDetailed
