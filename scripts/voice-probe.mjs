@@ -30,10 +30,18 @@
  */
 
 export const DEFAULTS = Object.freeze({
-  /** Heals within the window before we declare the tunnel FLAPPING. */
+  /** Heals within flapWindowMs before we declare the tunnel FLAPPING. */
   flapThreshold: 3,
   /** Rolling window for flap detection. */
   flapWindowMs: 60 * 60 * 1000,
+  /**
+   * Heal timestamps are retained this long — LONGER than flapWindowMs — purely so
+   * sub-threshold activity can be REPORTED. See rollupDue(): a tunnel healing 2x/hr
+   * forever never crosses flapThreshold, and without this it would be invisible.
+   */
+  retentionMs: 24 * 60 * 60 * 1000,
+  /** How often to emit the passive rollup of sub-threshold heal activity. */
+  rollupEveryMs: 24 * 60 * 60 * 1000,
 });
 
 /** Observed outcome of one probe cycle. */
@@ -47,10 +55,52 @@ export const OBSERVED = Object.freeze({
 });
 
 export function initialProbeState() {
-  return { service: 'up', healsAt: [], flapAnnounced: false };
+  return { service: 'up', healsAt: [], flapAnnounced: false, lastRollupAt: 0 };
 }
 
 const pruneHeals = (healsAt, now, windowMs) => healsAt.filter((t) => now - t < windowMs);
+
+/** Heals inside the flap window. Pure. */
+export const healsInWindow = (healsAt, now, windowMs) => healsAt.filter((t) => now - t < windowMs).length;
+
+/**
+ * Pure. Is a passive rollup of sub-threshold heal activity due?
+ *
+ * WHY: "silent" must not become "invisible". The flap rule only announces above
+ * flapThreshold heals/hour. A tunnel healing 2x/hr forever never crosses it and, with
+ * nothing else emitting, nobody would ever learn. Persisting healsAt[] is only the
+ * SUBSTRATE — and "the substrate exists" is itself a proxy for "the number is
+ * reported". This is the function that actually reports it. Threshold-not-crossed
+ * must be observable. (aurex, 2026-07-09)
+ *
+ * Emits at most once per rollupEveryMs, and only when there is something to say.
+ */
+export function rollupDue(state, now, cfg = DEFAULTS) {
+  const healsLastDay = healsInWindow(state.healsAt, now, cfg.retentionMs);
+  const healsLastHour = healsInWindow(state.healsAt, now, cfg.flapWindowMs);
+
+  // lastRollupAt === 0 means "clock not started yet", NOT "infinitely overdue".
+  // Treating unset as overdue would page on the very first transient heal — which is
+  // precisely the noise the silent-heal rule exists to remove. The caller seeds it.
+  const started = Boolean(state.lastRollupAt);
+  const elapsed = now - (state.lastRollupAt || 0);
+
+  return {
+    due: started && healsLastDay > 0 && elapsed >= cfg.rollupEveryMs,
+    seedClock: !started,
+    healsLastDay,
+    healsLastHour,
+  };
+}
+
+/** Human-readable passive rollup. Pure. */
+export function formatRollup({ healsLastDay, healsLastHour }, domain = 'voice tunnel') {
+  return (
+    `[voice-probe] 24h rollup: ${domain} self-healed ${healsLastDay} time(s) in the last 24h ` +
+    `(${healsLastHour} in the last hour). Below the flap threshold, so no alert was raised — ` +
+    `reporting it so sub-threshold flapping is visible rather than merely silent.`
+  );
+}
 
 /**
  * Pure. Decide what (if anything) to announce for one probe cycle.
@@ -62,10 +112,11 @@ const pruneHeals = (healsAt, now, windowMs) => healsAt.filter((t) => now - t < w
  * @returns {{state:object, notify:null|{kind:'recovered'|'outage'|'flapping', healCount?:number}}}
  */
 export function nextProbeState(prev, observed, now, cfg = DEFAULTS) {
-  const healsAt = pruneHeals(prev.healsAt, now, cfg.flapWindowMs);
-  // Once the window drains, a future flap is newsworthy again.
-  const flapAnnounced = healsAt.length === 0 ? false : prev.flapAnnounced;
-  const state = { service: prev.service, healsAt, flapAnnounced };
+  // Retain 24h of heals (for the rollup); flap detection only counts the last hour.
+  const healsAt = pruneHeals(prev.healsAt, now, cfg.retentionMs);
+  // Once the FLAP window drains, a future flap is newsworthy again.
+  const flapAnnounced = healsInWindow(healsAt, now, cfg.flapWindowMs) === 0 ? false : prev.flapAnnounced;
+  const state = { service: prev.service, healsAt, flapAnnounced, lastRollupAt: prev.lastRollupAt || 0 };
 
   if (observed === OBSERVED.UP) {
     state.service = 'up';
@@ -76,11 +127,12 @@ export function nextProbeState(prev, observed, now, cfg = DEFAULTS) {
   if (observed === OBSERVED.HEALED) {
     state.service = 'up';
     state.healsAt = [...healsAt, now];
+    const flapCount = healsInWindow(state.healsAt, now, cfg.flapWindowMs);
 
     // Flapping outranks a routine recovery notice: it is the underlying signal.
-    if (state.healsAt.length > cfg.flapThreshold && !state.flapAnnounced) {
+    if (flapCount > cfg.flapThreshold && !state.flapAnnounced) {
       state.flapAnnounced = true;
-      return { state, notify: { kind: 'flapping', healCount: state.healsAt.length } };
+      return { state, notify: { kind: 'flapping', healCount: flapCount } };
     }
     // Recovering from a *previously announced* outage is still worth one line.
     if (prev.service === 'down') return { state, notify: { kind: 'recovered' } };

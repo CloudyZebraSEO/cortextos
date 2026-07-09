@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * scripts/voice-probe-run.mjs — I/O runner for the voice-tunnel probe.
  *
@@ -27,11 +26,15 @@ import https from 'https';
 import http from 'http';
 import { spawn, execFileSync } from 'child_process';
 import { appendFileSync, readFileSync, writeFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { probeUntilUpOrTimeout } from './probe-grace.mjs';
-import { DEFAULTS, OBSERVED, nextProbeState, initialProbeState, formatProbeNotification } from './voice-probe.mjs';
+import {
+  DEFAULTS, OBSERVED, nextProbeState, initialProbeState, formatProbeNotification,
+  rollupDue, formatRollup,
+} from './voice-probe.mjs';
 
-const REPO_ROOT = join(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 function arg(name, fallback = undefined) {
   const i = process.argv.indexOf(`--${name}`);
@@ -156,35 +159,76 @@ async function observe() {
     : { observed: OBSERVED.DOWN, ctx: { status: re.status, detail: re.detail, hubUp } };
 }
 
-async function cycle() {
+/**
+ * One probe cycle. Dependencies injected so the persist/alert SEAM is unit-testable —
+ * that is exactly where the dry-run bug hid, invisible to every pure-core test.
+ *
+ * INVARIANT: `dryRun` performs ZERO writes — no saveState, no alert. A dry run at DOWN
+ * must NOT persist service:'down', or the next REAL outage would be silently suppressed
+ * and a later heal would report "recovery" from an outage nobody was ever told about.
+ *
+ * A DRY RUN THAT WRITES STATE IS NOT A DRY RUN.
+ */
+export async function runCycle({ observe, loadState, saveState, alert, now = Date.now(), dryRun = false, cfg = DEFAULTS, domain = 'voice tunnel', hubPort = 8790 }) {
   const { observed, ctx } = await observe();
-  const prev = loadState();
-  const { state, notify } = nextProbeState(prev, observed, Date.now(), DEFAULTS);
-  saveState(state);
+  const prev = await loadState();
+  const { state, notify } = nextProbeState(prev, observed, now, cfg);
 
-  log(`observed=${observed} service=${state.service} heals_in_window=${state.healsAt.length}`);
-  if (notify) {
-    const text = formatProbeNotification(notify, { domain: DOMAIN, hubPort: HUB_PORT, ...ctx });
-    log(`NOTIFY ${notify.kind}`);
-    alert(text);
+  if (dryRun) {
+    return { observed, state: prev, notified: null, persisted: false, wouldNotify: notify };
   }
-  return observed;
+
+  // Passive exposure of SUB-THRESHOLD heals: silent must not mean invisible.
+  // Checked against the post-cycle state so a heal counted this tick is included.
+  const roll = rollupDue(state, now, cfg);
+  // Seed the clock on first real cycle (unset != overdue), or restart it after emitting.
+  if (roll.seedClock || roll.due) state.lastRollupAt = now;
+
+  await saveState(state);
+
+  let notified = null;
+  if (notify) {
+    await alert(formatProbeNotification(notify, { domain, hubPort, ...ctx }));
+    notified = notify;
+  }
+  if (roll.due) await alert(formatRollup(roll, domain));
+
+  return { observed, state, notified, persisted: true, rolledUp: roll.due, healsLastDay: roll.healsLastDay };
 }
 
-if (ONCE) {
-  cycle().then((o) => process.exit(o === OBSERVED.DOWN ? 1 : 0));
-} else {
-  log(`starting probe loop every ${INTERVAL_S}s (domain=${DOMAIN}, state=${STATE_PATH})`);
-  // Re-entrancy guard: a heal path takes ~75s (25s ngrok connect + up to 50s bounded
-  // grace). At the default 300s cadence that never overlaps, but a shorter --interval
-  // or a stalled probe would let setInterval re-enter cycle() and race the state file
-  // (double-heal, double-alert, lost heal timestamps). Skip the tick instead.
-  let inFlight = false;
-  const guardedCycle = async () => {
-    if (inFlight) { log('previous cycle still running — skipping this tick'); return; }
-    inFlight = true;
-    try { await cycle(); } catch (e) { log(`cycle error: ${e.message}`); } finally { inFlight = false; }
+/* --- process wiring below; the logic above is what is tested --- */
+
+function main() {
+  const cycle = async () => {
+    const out = await runCycle({
+      observe, loadState, saveState, alert, dryRun: DRY_RUN, domain: DOMAIN, hubPort: HUB_PORT,
+    });
+    const heals = out.state.healsAt?.length ?? 0;
+    log(`observed=${out.observed} service=${out.state.service} heals_24h=${heals}${DRY_RUN ? ' [dry-run: no writes]' : ''}`);
+    if (DRY_RUN && out.wouldNotify) log(`DRY-RUN would alert (${out.wouldNotify.kind}) — state NOT advanced`);
+    if (out.notified) log(`NOTIFY ${out.notified.kind}`);
+    if (out.rolledUp) log(`ROLLUP emitted (${out.healsLastDay} heals/24h)`);
+    return out.observed;
   };
-  guardedCycle();
-  setInterval(guardedCycle, INTERVAL_S * 1000);
+
+  if (ONCE) {
+    cycle().then((o) => process.exit(o === OBSERVED.DOWN ? 1 : 0));
+  } else {
+    log(`starting probe loop every ${INTERVAL_S}s (domain=${DOMAIN}, state=${STATE_PATH})`);
+    // Re-entrancy guard: a heal path takes ~75s (25s ngrok connect + up to 50s bounded
+    // grace). At the default 300s cadence that never overlaps, but a shorter --interval
+    // or a stalled probe would let setInterval re-enter and race the state file
+    // (double-heal, double-alert, lost heal timestamps → corrupted flap detection).
+    let inFlight = false;
+    const guardedCycle = async () => {
+      if (inFlight) { log('previous cycle still running — skipping this tick'); return; }
+      inFlight = true;
+      try { await cycle(); } catch (e) { log(`cycle error: ${e.message}`); } finally { inFlight = false; }
+    };
+    guardedCycle();
+    setInterval(guardedCycle, INTERVAL_S * 1000);
+  }
 }
+
+// Only run when invoked directly, so tests can import runCycle() without side effects.
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) main();

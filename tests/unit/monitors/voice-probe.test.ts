@@ -89,14 +89,15 @@ describe('nextProbeState — flap detection (>3 heals/hr), announced once', () =
     expect(again.notify).toBeNull();
   });
 
-  it('heals outside the rolling window are pruned, and a later flap is newsworthy again', () => {
+  it('the flap latch releases once the FLAP window drains (heals stay for the 24h rollup)', () => {
     let s = initialProbeState();
     for (let i = 0; i <= DEFAULTS.flapThreshold; i++) s = nextProbeState(s, OBSERVED.HEALED, T0 + min(i * 5)).state;
     expect(s.flapAnnounced).toBe(true);
 
-    // Long quiet period: window drains, flap latch releases.
+    // Quiet past the FLAP window: latch releases. Heals are RETAINED (24h) so the
+    // rollup can still report sub-threshold activity — retention != flap window.
     const quiet = nextProbeState(s, OBSERVED.UP, T0 + DEFAULTS.flapWindowMs + min(60));
-    expect(quiet.state.healsAt).toHaveLength(0);
+    expect(quiet.state.healsAt.length).toBeGreaterThan(0);
     expect(quiet.state.flapAnnounced).toBe(false);
 
     // A fresh burst can announce again.
