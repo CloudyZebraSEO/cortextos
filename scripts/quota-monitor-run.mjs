@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * scripts/quota-monitor-run.mjs — I/O runner for the Claude usage-cap detector.
  *
