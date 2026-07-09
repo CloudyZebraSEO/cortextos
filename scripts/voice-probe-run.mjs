@@ -175,6 +175,16 @@ if (ONCE) {
   cycle().then((o) => process.exit(o === OBSERVED.DOWN ? 1 : 0));
 } else {
   log(`starting probe loop every ${INTERVAL_S}s (domain=${DOMAIN}, state=${STATE_PATH})`);
-  cycle();
-  setInterval(() => { cycle().catch((e) => log(`cycle error: ${e.message}`)); }, INTERVAL_S * 1000);
+  // Re-entrancy guard: a heal path takes ~75s (25s ngrok connect + up to 50s bounded
+  // grace). At the default 300s cadence that never overlaps, but a shorter --interval
+  // or a stalled probe would let setInterval re-enter cycle() and race the state file
+  // (double-heal, double-alert, lost heal timestamps). Skip the tick instead.
+  let inFlight = false;
+  const guardedCycle = async () => {
+    if (inFlight) { log('previous cycle still running — skipping this tick'); return; }
+    inFlight = true;
+    try { await cycle(); } catch (e) { log(`cycle error: ${e.message}`); } finally { inFlight = false; }
+  };
+  guardedCycle();
+  setInterval(guardedCycle, INTERVAL_S * 1000);
 }
