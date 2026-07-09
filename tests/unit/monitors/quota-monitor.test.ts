@@ -90,7 +90,7 @@ describe('evaluateUsage — both windows are independent; alert on either', () =
 
   it('alerts at/above the alert threshold', () => {
     expect(evaluateUsage(fresh({ seven_day_utilization: 0.99 }), NOW).level).toBe(LEVEL.ALERT);
-    expect(evaluateUsage(fresh({ five_hour_utilization: 1.0 }), NOW).level).toBe(LEVEL.ALERT);
+    expect(evaluateUsage(fresh({ five_hour_utilization: 0.995 }), NOW).level).toBe(LEVEL.ALERT);
   });
 
   it('alert on one window outranks warn on the other', () => {
@@ -170,7 +170,7 @@ describe('nextEpisodeState — a check that cannot see must say so', () => {
 
 describe('formatNotification', () => {
   it('an alert carries the do-NOT-restart guidance (restarting cannot help; cap is account-wide)', () => {
-    const snap = fresh({ seven_day_utilization: 1.0 });
+    const snap = fresh({ seven_day_utilization: 0.995 });
     const result = evaluateUsage(snap, NOW);
     const text = formatNotification({ kind: 'escalation', level: LEVEL.ALERT }, result, snap);
     expect(text).toMatch(/do not restart/i);

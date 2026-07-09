@@ -52,6 +52,12 @@ export interface UsageSnapshot {
   account: string;
   five_hour_utilization: number;
   seven_day_utilization: number;
+  five_hour_severity?: string;
+  seven_day_severity?: string;
+  five_hour_resets_at?: string;
+  seven_day_resets_at?: string;
+  five_hour_is_active?: boolean;
+  seven_day_is_active?: boolean;
   fetched_at: string;
 }
 
@@ -64,6 +70,12 @@ export interface CheckUsageResult {
   account: string;
   five_hour_utilization: number;
   seven_day_utilization: number;
+  five_hour_severity?: string;
+  seven_day_severity?: string;
+  five_hour_resets_at?: string;
+  seven_day_resets_at?: string;
+  five_hour_is_active?: boolean;
+  seven_day_is_active?: boolean;
   cached: boolean;
   fetched_at: string;
 }
@@ -209,6 +221,32 @@ function saveCache(ctxRoot: string, snapshot: UsageSnapshot): void {
   } catch { /* ignore */ }
 }
 
+interface RawUsageWindow {
+  utilization?: number;
+  percent?: number;
+  resets_at?: string;
+  severity?: string;
+  is_active?: boolean;
+}
+
+interface RawUsageLimit extends RawUsageWindow {
+  kind?: string;
+}
+
+function percentToFraction(v: number | undefined): number | undefined {
+  if (v === undefined || !Number.isFinite(v)) return undefined;
+  return v / 100;
+}
+
+function utilizationPercentFrom(window: RawUsageWindow | undefined): number | undefined {
+  if (!window) return undefined;
+  return window.percent ?? window.utilization;
+}
+
+function usageLimit(limits: RawUsageLimit[] | undefined, kind: string): RawUsageLimit | undefined {
+  return limits?.find((limit) => limit.kind === kind);
+}
+
 // --- check-usage-api ---
 
 /**
@@ -240,40 +278,54 @@ export async function checkUsageApi(
     throw new Error(`Usage API returned ${response.status}: ${await response.text()}`);
   }
 
-  // The Anthropic OAuth usage API returns NESTED objects:
+  // The Anthropic OAuth usage API returns PERCENT values, not normalized
+  // fractions. Prefer limits[] because its kind labels declare the window:
+  //   session    → 5h cap
+  //   weekly_all → 7d cap
+  // Fallback to nested five_hour/seven_day utilization only as a percent field.
+  // Never infer the unit from magnitude: percent=1 means 1%, not 100%.
+  //
+  // Historical context: the API also returns NESTED objects:
   //   { five_hour: { utilization, resets_at }, seven_day: {...}, ... }
   // The earlier flat-only parsing always returned undefined → normalize → 0
   // → "100% remaining" regardless of real usage. That made the watchdog
   // blind to real burn (it tripped only on ccusage's heuristic) and
-  // hid Sondre's actual quota in the dashboard. Keep flat fallbacks in
-  // case the API ever returns either shape.
+  // hid Sondre's actual quota in the dashboard. Flat fallbacks are still raw
+  // API fields, so they are treated as percent too. Keep dashboard/src/lib/quota.ts
+  // in sync with this source-unit parsing.
   const data = await response.json() as {
-    five_hour?: { utilization?: number };
-    seven_day?: { utilization?: number };
+    limits?: RawUsageLimit[];
+    five_hour?: RawUsageWindow;
+    seven_day?: RawUsageWindow;
     five_hour_utilization?: number;
     seven_day_utilization?: number;
     fiveHourUtilization?: number;
     sevenDayUtilization?: number;
   };
 
-  // Normalize 0–100 → 0.0–1.0 if needed
-  const normalize = (v: number | undefined) => {
-    if (v === undefined) return 0;
-    return v > 1 ? v / 100 : v;
-  };
+  const fiveHourLimit = usageLimit(data.limits, 'session');
+  const sevenDayLimit = usageLimit(data.limits, 'weekly_all');
 
-  const fiveHour = normalize(
-    data.five_hour?.utilization ?? data.five_hour_utilization ?? data.fiveHourUtilization,
-  );
-  const sevenDay = normalize(
-    data.seven_day?.utilization ?? data.seven_day_utilization ?? data.sevenDayUtilization,
-  );
+  const fiveHour = percentToFraction(utilizationPercentFrom(fiveHourLimit))
+    ?? percentToFraction(utilizationPercentFrom(data.five_hour))
+    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization)
+    ?? 0;
+  const sevenDay = percentToFraction(utilizationPercentFrom(sevenDayLimit))
+    ?? percentToFraction(utilizationPercentFrom(data.seven_day))
+    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization)
+    ?? 0;
   const fetchedAt = new Date().toISOString();
 
   const snapshot: UsageSnapshot = {
     account: accountName,
     five_hour_utilization: fiveHour,
     seven_day_utilization: sevenDay,
+    five_hour_severity: fiveHourLimit?.severity ?? data.five_hour?.severity,
+    seven_day_severity: sevenDayLimit?.severity ?? data.seven_day?.severity,
+    five_hour_resets_at: fiveHourLimit?.resets_at ?? data.five_hour?.resets_at,
+    seven_day_resets_at: sevenDayLimit?.resets_at ?? data.seven_day?.resets_at,
+    five_hour_is_active: fiveHourLimit?.is_active ?? data.five_hour?.is_active,
+    seven_day_is_active: sevenDayLimit?.is_active ?? data.seven_day?.is_active,
     fetched_at: fetchedAt,
   };
 

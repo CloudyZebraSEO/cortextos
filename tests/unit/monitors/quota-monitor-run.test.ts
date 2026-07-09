@@ -26,7 +26,7 @@ const snap = (over: Record<string, unknown> = {}) => ({
   cached: true,
   ...over,
 });
-const AT_ALERT = snap({ seven_day_utilization: 1.0 });
+const AT_ALERT = snap({ seven_day_utilization: 0.995 });
 
 /** In-memory persistence so we can assert on writes without touching disk. */
 function harness(initial = initialEpisodeState()) {

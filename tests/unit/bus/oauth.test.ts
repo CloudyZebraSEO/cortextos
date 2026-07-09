@@ -18,6 +18,7 @@ const {
   ALERT_5H,
   ALERT_7D,
 } = await import('../../../src/bus/oauth.js');
+const { evaluateUsage, LEVEL } = await import('../../../scripts/quota-monitor.mjs');
 
 // Use 4h expiry to stay above the 2h refresh-before-use threshold
 const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
@@ -171,7 +172,7 @@ describe('checkUsageApi', () => {
     writeStore();
     mockFetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ five_hour_utilization: 0.42, seven_day_utilization: 0.18 }),
+      json: async () => ({ five_hour: { utilization: 42 }, seven_day: { utilization: 18 } }),
     });
 
     const result = await checkUsageApi(tmpDir);
@@ -185,7 +186,7 @@ describe('checkUsageApi', () => {
     writeStore();
     mockFetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ five_hour_utilization: 42, seven_day_utilization: 18 }),
+      json: async () => ({ five_hour: { utilization: 42 }, seven_day: { utilization: 18 } }),
     });
 
     const result = await checkUsageApi(tmpDir, { force: true });
@@ -193,11 +194,75 @@ describe('checkUsageApi', () => {
     expect(result.seven_day_utilization).toBeCloseTo(0.18);
   });
 
+  it('treats the raw API percent value 1 as 1%, not 100%, before evaluateUsage sees it', async () => {
+    writeStore();
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        limits: [
+          { kind: 'session', percent: 1, severity: 'normal', is_active: false, resets_at: '2026-07-10T03:49:59Z' },
+          { kind: 'weekly_all', percent: 4, severity: 'normal', is_active: false, resets_at: '2026-07-16T14:00:00Z' },
+        ],
+        five_hour: { utilization: 1, resets_at: '2026-07-10T03:49:59Z' },
+        seven_day: { utilization: 4, resets_at: '2026-07-16T14:00:00Z' },
+      }),
+    });
+
+    const result = await checkUsageApi(tmpDir, { force: true });
+    expect(result.five_hour_utilization).toBeCloseTo(0.01);
+    expect(result.seven_day_utilization).toBeCloseTo(0.04);
+    expect(result.five_hour_severity).toBe('normal');
+    expect(result.seven_day_severity).toBe('normal');
+    expect(result.five_hour_resets_at).toBe('2026-07-10T03:49:59Z');
+    expect(result.seven_day_resets_at).toBe('2026-07-16T14:00:00Z');
+    expect(result.five_hour_is_active).toBe(false);
+    expect(result.seven_day_is_active).toBe(false);
+    expect(evaluateUsage(result, Date.parse(result.fetched_at)).level).toBe(LEVEL.OK);
+  });
+
+  it('treats raw API percent 100 as the cap-hit fixture', async () => {
+    writeStore();
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        limits: [
+          { kind: 'session', percent: 100, severity: 'critical', is_active: true, resets_at: '2026-07-10T03:49:59Z' },
+          { kind: 'weekly_all', percent: 4, severity: 'normal', is_active: false, resets_at: '2026-07-16T14:00:00Z' },
+        ],
+      }),
+    });
+
+    const result = await checkUsageApi(tmpDir, { force: true });
+    expect(result.five_hour_utilization).toBeCloseTo(1);
+    expect(result.five_hour_severity).toBe('critical');
+    expect(result.five_hour_is_active).toBe(true);
+    expect(evaluateUsage(result, Date.parse(result.fetched_at)).level).toBe(LEVEL.ALERT);
+  });
+
+  it('maps the full raw API percent band 0..100 to normalized utilization without magnitude inference', async () => {
+    writeStore();
+    for (let percent = 0; percent <= 100; percent++) {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          limits: [
+            { kind: 'session', percent, severity: 'normal', is_active: false, resets_at: '2026-07-10T03:49:59Z' },
+            { kind: 'weekly_all', percent, severity: 'normal', is_active: false, resets_at: '2026-07-16T14:00:00Z' },
+          ],
+        }),
+      });
+
+      const result = await checkUsageApi(tmpDir, { force: true });
+      expect(result.five_hour_utilization).toBeCloseTo(percent / 100);
+      expect(result.seven_day_utilization).toBeCloseTo(percent / 100);
+    }
+  });
+
   it('returns cached result within TTL', async () => {
     writeStore();
     mockFetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ five_hour_utilization: 0.5, seven_day_utilization: 0.3 }),
+      json: async () => ({ five_hour: { utilization: 50 }, seven_day: { utilization: 30 } }),
     });
 
     await checkUsageApi(tmpDir); // prime cache
@@ -210,7 +275,7 @@ describe('checkUsageApi', () => {
     writeStore();
     mockFetch.mockResolvedValue({
       ok: true,
-      json: async () => ({ five_hour_utilization: 0.5, seven_day_utilization: 0.3 }),
+      json: async () => ({ five_hour: { utilization: 50 }, seven_day: { utilization: 30 } }),
     });
 
     await checkUsageApi(tmpDir);
@@ -234,7 +299,7 @@ describe('checkUsageApi', () => {
     writeStore();
     mockFetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ five_hour_utilization: 0.1, seven_day_utilization: 0.05 }),
+      json: async () => ({ five_hour: { utilization: 10 }, seven_day: { utilization: 5 } }),
     });
 
     await checkUsageApi(tmpDir, { force: true });
@@ -323,7 +388,7 @@ describe('rotateOAuth', () => {
     // Preflight fetch for secondary
     mockFetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ five_hour_utilization: 0.1, seven_day_utilization: 0.05 }),
+      json: async () => ({ five_hour: { utilization: 10 }, seven_day: { utilization: 5 } }),
     });
 
     const result = await rotateOAuth(tmpDir, frameworkRoot, 'acme');
@@ -369,7 +434,7 @@ describe('rotateOAuth', () => {
 
     mockFetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ five_hour_utilization: 0.1, seven_day_utilization: 0.05 }),
+      json: async () => ({ five_hour: { utilization: 10 }, seven_day: { utilization: 5 } }),
     });
 
     const result = await rotateOAuth(tmpDir, frameworkRoot, 'acme', { force: true });
