@@ -29,8 +29,8 @@ export interface OAuthAccount {
   refresh_token: string;
   expires_at: number; // Unix ms
   last_refreshed: string; // ISO 8601
-  five_hour_utilization: number; // 0.0–1.0
-  seven_day_utilization: number; // 0.0–1.0
+  five_hour_utilization?: number; // 0.0–1.0 when known; absent means cannot decide
+  seven_day_utilization?: number; // 0.0–1.0 when known; absent means cannot decide
 }
 
 export interface AccountsStore {
@@ -44,8 +44,8 @@ export interface RotationLogEntry {
   from: string;
   to: string;
   reason: string;
-  five_hour_util: number;
-  seven_day_util: number;
+  five_hour_util?: number;
+  seven_day_util?: number;
 }
 
 export interface UsageSnapshot {
@@ -419,10 +419,18 @@ export async function rotateOAuth(
   const current = store.accounts[currentName];
   if (!current) return { rotated: false, reason: `Active account "${currentName}" not found` };
 
+  if (!opts.force && !hasCompleteUtilization(current)) {
+    return {
+      rotated: false,
+      reason: `Cannot decide whether to rotate account "${currentName}": ${missingUtilizationReason(current)}`,
+    };
+  }
+
   // Check utilization thresholds (or force flag)
   const needsRotation = opts.force ||
-    current.five_hour_utilization >= THRESHOLD_5H ||
-    current.seven_day_utilization >= THRESHOLD_7D;
+    (hasCompleteUtilization(current) &&
+      (current.five_hour_utilization >= THRESHOLD_5H ||
+        current.seven_day_utilization >= THRESHOLD_7D));
 
   if (!needsRotation) {
     return {
@@ -434,7 +442,7 @@ export async function rotateOAuth(
   // Find the next account with lowest 5h utilization
   const candidates = Object.entries(store.accounts)
     .filter(([name]) => name !== currentName)
-    .sort(([, a], [, b]) => a.five_hour_utilization - b.five_hour_utilization);
+    .sort(([, a], [, b]) => utilizationSortValue(a) - utilizationSortValue(b));
 
   if (candidates.length === 0) {
     return { rotated: false, reason: 'No alternate accounts available for rotation' };
@@ -476,7 +484,7 @@ export async function rotateOAuth(
     timestamp: new Date().toISOString(),
     from: currentName,
     to: nextName,
-    reason: opts.reason || buildRotationReason(current),
+    reason: opts.reason || (opts.force ? 'Forced OAuth rotation' : buildRotationReason(current)),
     five_hour_util: current.five_hour_utilization,
     seven_day_util: current.seven_day_utilization,
   };
@@ -499,13 +507,40 @@ export async function rotateOAuth(
 // --- Helpers ---
 
 function buildRotationReason(account: OAuthAccount): string {
+  if (!hasCompleteUtilization(account)) {
+    return `Cannot decide OAuth rotation: ${missingUtilizationReason(account)}`;
+  }
   if (account.five_hour_utilization >= THRESHOLD_5H) {
     return `5h utilization at ${pct(account.five_hour_utilization)} (threshold: ${pct(THRESHOLD_5H)})`;
   }
   return `7d utilization at ${pct(account.seven_day_utilization)} (threshold: ${pct(THRESHOLD_7D)})`;
 }
 
-function pct(v: number): string {
+function hasCompleteUtilization(
+  account: OAuthAccount,
+): account is OAuthAccount & Required<Pick<OAuthAccount, 'five_hour_utilization' | 'seven_day_utilization'>> {
+  return isKnownUtilization(account.five_hour_utilization) && isKnownUtilization(account.seven_day_utilization);
+}
+
+function missingUtilizationReason(account: OAuthAccount): string {
+  const missing: string[] = [];
+  if (!isKnownUtilization(account.five_hour_utilization)) missing.push('missing five_hour_utilization');
+  if (!isKnownUtilization(account.seven_day_utilization)) missing.push('missing seven_day_utilization');
+  return missing.join(', ');
+}
+
+function utilizationSortValue(account: OAuthAccount): number {
+  return isKnownUtilization(account.five_hour_utilization)
+    ? account.five_hour_utilization
+    : Number.POSITIVE_INFINITY;
+}
+
+function isKnownUtilization(v: number | undefined): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function pct(v: number | undefined): string {
+  if (!isKnownUtilization(v)) return 'unknown';
   return `${Math.round(v * 100)}%`;
 }
 

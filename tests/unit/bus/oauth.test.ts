@@ -404,6 +404,48 @@ describe('rotateOAuth', () => {
     expect(result.reason).toContain('within limits');
   });
 
+  it('fails closed instead of reporting within limits when active 5h utilization is missing', async () => {
+    const missingFiveHourStore = {
+      ...SAMPLE_STORE,
+      accounts: {
+        ...SAMPLE_STORE.accounts,
+        primary: {
+          ...SAMPLE_STORE.accounts.primary,
+          five_hour_utilization: undefined,
+          seven_day_utilization: 0.2,
+        },
+      },
+    };
+    writeStore(missingFiveHourStore);
+
+    const result = await rotateOAuth(tmpDir, frameworkRoot, 'acme');
+    expect(result.rotated).toBe(false);
+    expect(result.reason).toContain('Cannot decide');
+    expect(result.reason).toContain('missing five_hour_utilization');
+    expect(result.reason).not.toContain('within limits');
+  });
+
+  it('fails closed instead of reporting within limits when active 7d utilization is missing', async () => {
+    const missingSevenDayStore = {
+      ...SAMPLE_STORE,
+      accounts: {
+        ...SAMPLE_STORE.accounts,
+        primary: {
+          ...SAMPLE_STORE.accounts.primary,
+          five_hour_utilization: 0.3,
+          seven_day_utilization: undefined,
+        },
+      },
+    };
+    writeStore(missingSevenDayStore);
+
+    const result = await rotateOAuth(tmpDir, frameworkRoot, 'acme');
+    expect(result.rotated).toBe(false);
+    expect(result.reason).toContain('Cannot decide');
+    expect(result.reason).toContain('missing seven_day_utilization');
+    expect(result.reason).not.toContain('within limits');
+  });
+
   it('rotates when 5h utilization exceeds threshold', async () => {
     const highUtilStore = {
       ...SAMPLE_STORE,

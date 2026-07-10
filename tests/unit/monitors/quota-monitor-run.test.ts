@@ -123,4 +123,18 @@ describe('runCycle — real runs keep alert-once-per-episode', () => {
     expect(h.store.state.staleStreak).toBe(1);
     expect(h.notify).not.toHaveBeenCalled(); // not yet — announced after staleNotifyAfter
   });
+
+  it('announces BLIND after repeated failed reads without needing a fabricated zero snapshot', async () => {
+    const h = harness();
+    const base = { loadState: h.loadState, saveState: h.saveState, notify: h.notify, now: NOW, dryRun: false };
+
+    for (let i = 0; i < 3; i++) {
+      await runCycle({ ...base, fetchUsage: async () => { throw new Error('boom'); } });
+    }
+
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(h.notify.mock.calls[0][0]).toContain('QUOTA MONITOR BLIND');
+    expect(h.notify.mock.calls[0][0]).toContain('cannot read usage API');
+    expect(h.notify.mock.calls[0][0]).not.toContain('0.0%');
+  });
 });

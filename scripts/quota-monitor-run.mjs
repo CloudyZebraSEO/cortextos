@@ -71,7 +71,7 @@ export async function runCycle({ fetchUsage, loadState, saveState, notify, now =
   }
 
   await saveState(state);
-  if (n) await notify(formatNotification(n, result, snapshot ?? { five_hour_utilization: 0, seven_day_utilization: 0 }), n);
+  if (n) await notify(formatNotification(n, result, snapshot), n);
   return { result, state, notified: n, persisted: true };
 }
 
