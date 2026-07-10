@@ -258,6 +258,35 @@ describe('checkUsageApi', () => {
     }
   });
 
+  it('fails closed when the API payload has no recognizable usage fields', async () => {
+    writeStore();
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({}),
+    });
+
+    const result = await checkUsageApi(tmpDir, { force: true });
+    expect(result.five_hour_utilization).toBeUndefined();
+    expect(result.seven_day_utilization).toBeUndefined();
+    expect(evaluateUsage(result, Date.parse(result.fetched_at)).level).toBe(LEVEL.STALE);
+  });
+
+  it('fails closed when the API renames both usage windows', async () => {
+    writeStore();
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        session_window: { percent: 1 },
+        weekly_window: { percent: 4 },
+      }),
+    });
+
+    const result = await checkUsageApi(tmpDir, { force: true });
+    expect(result.five_hour_utilization).toBeUndefined();
+    expect(result.seven_day_utilization).toBeUndefined();
+    expect(evaluateUsage(result, Date.parse(result.fetched_at)).level).toBe(LEVEL.STALE);
+  });
+
   it('returns cached result within TTL', async () => {
     writeStore();
     mockFetch.mockResolvedValueOnce({

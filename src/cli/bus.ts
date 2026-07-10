@@ -2522,11 +2522,11 @@ busCommand
         console.log(JSON.stringify(result, null, 2));
       } else {
         const cached = result.cached ? ' (cached)' : '';
-        const warn5h = result.five_hour_utilization >= ALERT_5H ? ' ⚠️' : '';
-        const warn7d = result.seven_day_utilization >= ALERT_7D ? ' ⚠️' : '';
+        const warn5h = result.five_hour_utilization !== undefined && result.five_hour_utilization >= ALERT_5H ? ' ⚠️' : '';
+        const warn7d = result.seven_day_utilization !== undefined && result.seven_day_utilization >= ALERT_7D ? ' ⚠️' : '';
         console.log(`Account: ${result.account}${cached}`);
-        console.log(`5h utilization:  ${pct(result.five_hour_utilization)}${warn5h}`);
-        console.log(`7d utilization:  ${pct(result.seven_day_utilization)}${warn7d}`);
+        console.log(`5h utilization:  ${result.five_hour_utilization === undefined ? 'unknown' : pct(result.five_hour_utilization)}${warn5h}`);
+        console.log(`7d utilization:  ${result.seven_day_utilization === undefined ? 'unknown' : pct(result.seven_day_utilization)}${warn7d}`);
         console.log(`Fetched at: ${result.fetched_at}`);
       }
     } catch (err) {

@@ -50,8 +50,8 @@ export interface RotationLogEntry {
 
 export interface UsageSnapshot {
   account: string;
-  five_hour_utilization: number;
-  seven_day_utilization: number;
+  five_hour_utilization?: number;
+  seven_day_utilization?: number;
   five_hour_severity?: string;
   seven_day_severity?: string;
   five_hour_resets_at?: string;
@@ -68,8 +68,8 @@ export interface UsageCache {
 
 export interface CheckUsageResult {
   account: string;
-  five_hour_utilization: number;
-  seven_day_utilization: number;
+  five_hour_utilization?: number;
+  seven_day_utilization?: number;
   five_hour_severity?: string;
   seven_day_severity?: string;
   five_hour_resets_at?: string;
@@ -308,12 +308,10 @@ export async function checkUsageApi(
 
   const fiveHour = percentToFraction(utilizationPercentFrom(fiveHourLimit))
     ?? percentToFraction(utilizationPercentFrom(data.five_hour))
-    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization)
-    ?? 0;
+    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization);
   const sevenDay = percentToFraction(utilizationPercentFrom(sevenDayLimit))
     ?? percentToFraction(utilizationPercentFrom(data.seven_day))
-    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization)
-    ?? 0;
+    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization);
   const fetchedAt = new Date().toISOString();
 
   const snapshot: UsageSnapshot = {
@@ -334,8 +332,8 @@ export async function checkUsageApi(
 
   const store = loadAccounts(ctxRoot);
   if (store && store.accounts[accountName]) {
-    store.accounts[accountName].five_hour_utilization = fiveHour;
-    store.accounts[accountName].seven_day_utilization = sevenDay;
+    if (fiveHour !== undefined) store.accounts[accountName].five_hour_utilization = fiveHour;
+    if (sevenDay !== undefined) store.accounts[accountName].seven_day_utilization = sevenDay;
     saveAccounts(ctxRoot, store);
   }
 
@@ -467,8 +465,12 @@ export async function rotateOAuth(
   // PHASE 1: Update accounts.json (active + rotation_log)
   const reloaded = loadAccounts(ctxRoot)!;
   reloaded.active = nextName;
-  reloaded.accounts[nextName].five_hour_utilization = preflight.five_hour_utilization;
-  reloaded.accounts[nextName].seven_day_utilization = preflight.seven_day_utilization;
+  if (preflight.five_hour_utilization !== undefined) {
+    reloaded.accounts[nextName].five_hour_utilization = preflight.five_hour_utilization;
+  }
+  if (preflight.seven_day_utilization !== undefined) {
+    reloaded.accounts[nextName].seven_day_utilization = preflight.seven_day_utilization;
+  }
 
   const logEntry: RotationLogEntry = {
     timestamp: new Date().toISOString(),

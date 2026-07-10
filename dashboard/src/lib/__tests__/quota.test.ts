@@ -40,14 +40,18 @@ function rawUsage(percent: number) {
   };
 }
 
-async function snapshotFor(percent: number) {
+async function snapshotForPayload(payload: object) {
   mockFetch.mockResolvedValueOnce({
     ok: true,
-    json: async () => rawUsage(percent),
+    json: async () => payload,
   });
   const snapshot = await fetchQuotaSnapshot();
   expect(snapshot).not.toBeNull();
   return snapshot!;
+}
+
+async function snapshotFor(percent: number) {
+  return snapshotForPayload(rawUsage(percent));
 }
 
 describe('fetchQuotaSnapshot — raw Anthropic usage percent scale', () => {
@@ -63,5 +67,20 @@ describe('fetchQuotaSnapshot — raw Anthropic usage percent scale', () => {
       expect(snapshot.five_hour_remaining_pct).toBe(100 - percent);
       expect(snapshot.seven_day_remaining_pct).toBe(100 - percent);
     }
+  });
+
+  it('renders unknown when the API payload has no recognizable usage fields', async () => {
+    const snapshot = await snapshotForPayload({});
+    expect(snapshot.five_hour_remaining_pct).toBeNull();
+    expect(snapshot.seven_day_remaining_pct).toBeNull();
+  });
+
+  it('renders unknown when the API renames both usage windows', async () => {
+    const snapshot = await snapshotForPayload({
+      session_window: { percent: 1 },
+      weekly_window: { percent: 4 },
+    });
+    expect(snapshot.five_hour_remaining_pct).toBeNull();
+    expect(snapshot.seven_day_remaining_pct).toBeNull();
   });
 });

@@ -27,8 +27,8 @@ const CACHE_DIR = path.join(
 const CACHE_PATH = path.join(CACHE_DIR, 'quota-last-good.json');
 
 export interface QuotaSnapshot {
-  five_hour_remaining_pct: number;
-  seven_day_remaining_pct: number;
+  five_hour_remaining_pct: number | null;
+  seven_day_remaining_pct: number | null;
   five_hour_severity?: string;
   seven_day_severity?: string;
   five_hour_resets_at?: string;
@@ -129,9 +129,9 @@ async function fetchFresh(): Promise<QuotaSnapshot | null> {
   //   { five_hour: { utilization: 77.0, resets_at: "..." }, seven_day: {...}, ... }
   // We previously parsed flat fields (five_hour_utilization) which always
   // returned undefined → normalize → 0 → "100% remaining" regardless of
-  // real usage. Hence the "stuck at 100%" UX bug. The follow-up bug used
-  // v > 1 ? v/100 : v, so percent=1 rendered "0% remaining." The property is
-  // the API's stated unit, not the numeric magnitude.
+  // real usage. Hence the "stuck at 100%" UX bug. The follow-up bug inferred
+  // the scale from numeric magnitude, so percent=1 rendered "0% remaining."
+  // The property is the API's stated unit, not the numeric magnitude.
   const data = (await response.json()) as {
     limits?: RawUsageLimit[];
     five_hour?: RawUsageWindow;
@@ -147,16 +147,17 @@ async function fetchFresh(): Promise<QuotaSnapshot | null> {
 
   const fiveH = percentToFraction(utilizationPercentFrom(fiveHourLimit))
     ?? percentToFraction(utilizationPercentFrom(data.five_hour))
-    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization)
-    ?? 0;
+    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization);
   const sevenD = percentToFraction(utilizationPercentFrom(sevenDayLimit))
     ?? percentToFraction(utilizationPercentFrom(data.seven_day))
-    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization)
-    ?? 0;
+    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization);
+
+  const remainingPct = (utilization: number | undefined): number | null =>
+    utilization === undefined ? null : Math.round((1 - utilization) * 100);
 
   return {
-    five_hour_remaining_pct: Math.round((1 - fiveH) * 100),
-    seven_day_remaining_pct: Math.round((1 - sevenD) * 100),
+    five_hour_remaining_pct: remainingPct(fiveH),
+    seven_day_remaining_pct: remainingPct(sevenD),
     five_hour_severity: fiveHourLimit?.severity ?? data.five_hour?.severity,
     seven_day_severity: sevenDayLimit?.severity ?? data.seven_day?.severity,
     five_hour_resets_at: fiveHourLimit?.resets_at ?? data.five_hour?.resets_at,
