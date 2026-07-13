@@ -2522,11 +2522,11 @@ busCommand
         console.log(JSON.stringify(result, null, 2));
       } else {
         const cached = result.cached ? ' (cached)' : '';
-        const warn5h = result.five_hour_utilization >= ALERT_5H ? ' ⚠️' : '';
-        const warn7d = result.seven_day_utilization >= ALERT_7D ? ' ⚠️' : '';
+        const warn5h = result.five_hour_utilization !== undefined && result.five_hour_utilization >= ALERT_5H ? ' ⚠️' : '';
+        const warn7d = result.seven_day_utilization !== undefined && result.seven_day_utilization >= ALERT_7D ? ' ⚠️' : '';
         console.log(`Account: ${result.account}${cached}`);
-        console.log(`5h utilization:  ${pct(result.five_hour_utilization)}${warn5h}`);
-        console.log(`7d utilization:  ${pct(result.seven_day_utilization)}${warn7d}`);
+        console.log(`5h utilization:  ${result.five_hour_utilization === undefined ? 'unknown' : pct(result.five_hour_utilization)}${warn5h}`);
+        console.log(`7d utilization:  ${result.seven_day_utilization === undefined ? 'unknown' : pct(result.seven_day_utilization)}${warn7d}`);
         console.log(`Fetched at: ${result.fetched_at}`);
       }
     } catch (err) {
@@ -2598,8 +2598,8 @@ busCommand
     for (const [name, acct] of Object.entries(store.accounts)) {
       const active = name === store.active ? ' (active)' : '';
       const expiry = new Date(acct.expires_at).toISOString();
-      const warn5h = acct.five_hour_utilization >= ALERT_5H ? ' ⚠️' : '';
-      const warn7d = acct.seven_day_utilization >= ALERT_7D ? ' ⚠️' : '';
+      const warn5h = acct.five_hour_utilization !== undefined && acct.five_hour_utilization >= ALERT_5H ? ' ⚠️' : '';
+      const warn7d = acct.seven_day_utilization !== undefined && acct.seven_day_utilization >= ALERT_7D ? ' ⚠️' : '';
       console.log(`${name}${active}`);
       console.log(`  5h: ${pct(acct.five_hour_utilization)}${warn5h}  7d: ${pct(acct.seven_day_utilization)}${warn7d}  expires: ${expiry}`);
     }
@@ -2828,6 +2828,7 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function pct(v: number): string {
+function pct(v: number | undefined): string {
+  if (v === undefined || !Number.isFinite(v)) return 'unknown';
   return `${Math.round(v * 100)}%`;
 }

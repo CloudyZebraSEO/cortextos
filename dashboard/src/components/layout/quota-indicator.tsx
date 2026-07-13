@@ -4,8 +4,8 @@ import { useEffect, useState } from 'react';
 import { IconCircleDot } from '@tabler/icons-react';
 
 type QuotaSnapshot = {
-  five_hour_remaining_pct: number;
-  seven_day_remaining_pct: number;
+  five_hour_remaining_pct: number | null;
+  seven_day_remaining_pct: number | null;
   fetched_at: string;
   source: string;
   stale?: boolean;
@@ -107,6 +107,26 @@ export function QuotaIndicator() {
 
   const fiveH = snapshot.five_hour_remaining_pct;
   const sevenD = snapshot.seven_day_remaining_pct;
+  if (fiveH === null || sevenD === null) {
+    const isStale = !!snapshot.stale;
+    const ageLabel = isStale && snapshot.cache_age_ms != null ? formatAge(snapshot.cache_age_ms) : null;
+    const tooltipText =
+      `Quota usage unavailable\n` +
+      `source: ${snapshot.source}${isStale ? ' (cached)' : ''}\n` +
+      `updated: ${new Date(snapshot.fetched_at).toLocaleTimeString()}` +
+      (isStale ? `\nAPI call failed; showing last-good from ${ageLabel}` : '');
+
+    return (
+      <div
+        className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-muted-foreground ${isStale ? 'opacity-60' : ''}`}
+        title={tooltipText}
+        aria-label={`Quota status unknown${isStale ? `, cached from ${ageLabel}` : ''}`}
+      >
+        <IconCircleDot size={12} className="text-muted-foreground/50" />
+        <span>quota ?</span>
+      </div>
+    );
+  }
   const band = bandFor(fiveH);
   const isStale = !!snapshot.stale;
   const ageLabel = isStale && snapshot.cache_age_ms != null ? formatAge(snapshot.cache_age_ms) : null;

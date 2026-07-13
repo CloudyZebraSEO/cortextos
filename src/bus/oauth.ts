@@ -29,8 +29,8 @@ export interface OAuthAccount {
   refresh_token: string;
   expires_at: number; // Unix ms
   last_refreshed: string; // ISO 8601
-  five_hour_utilization: number; // 0.0–1.0
-  seven_day_utilization: number; // 0.0–1.0
+  five_hour_utilization?: number; // 0.0–1.0 when known; absent means cannot decide
+  seven_day_utilization?: number; // 0.0–1.0 when known; absent means cannot decide
 }
 
 export interface AccountsStore {
@@ -44,14 +44,20 @@ export interface RotationLogEntry {
   from: string;
   to: string;
   reason: string;
-  five_hour_util: number;
-  seven_day_util: number;
+  five_hour_util?: number;
+  seven_day_util?: number;
 }
 
 export interface UsageSnapshot {
   account: string;
-  five_hour_utilization: number;
-  seven_day_utilization: number;
+  five_hour_utilization?: number;
+  seven_day_utilization?: number;
+  five_hour_severity?: string;
+  seven_day_severity?: string;
+  five_hour_resets_at?: string;
+  seven_day_resets_at?: string;
+  five_hour_is_active?: boolean;
+  seven_day_is_active?: boolean;
   fetched_at: string;
 }
 
@@ -62,8 +68,14 @@ export interface UsageCache {
 
 export interface CheckUsageResult {
   account: string;
-  five_hour_utilization: number;
-  seven_day_utilization: number;
+  five_hour_utilization?: number;
+  seven_day_utilization?: number;
+  five_hour_severity?: string;
+  seven_day_severity?: string;
+  five_hour_resets_at?: string;
+  seven_day_resets_at?: string;
+  five_hour_is_active?: boolean;
+  seven_day_is_active?: boolean;
   cached: boolean;
   fetched_at: string;
 }
@@ -209,6 +221,32 @@ function saveCache(ctxRoot: string, snapshot: UsageSnapshot): void {
   } catch { /* ignore */ }
 }
 
+interface RawUsageWindow {
+  utilization?: number;
+  percent?: number;
+  resets_at?: string;
+  severity?: string;
+  is_active?: boolean;
+}
+
+interface RawUsageLimit extends RawUsageWindow {
+  kind?: string;
+}
+
+function percentToFraction(v: number | undefined): number | undefined {
+  if (v === undefined || !Number.isFinite(v)) return undefined;
+  return v / 100;
+}
+
+function utilizationPercentFrom(window: RawUsageWindow | undefined): number | undefined {
+  if (!window) return undefined;
+  return window.percent ?? window.utilization;
+}
+
+function usageLimit(limits: RawUsageLimit[] | undefined, kind: string): RawUsageLimit | undefined {
+  return limits?.find((limit) => limit.kind === kind);
+}
+
 // --- check-usage-api ---
 
 /**
@@ -240,40 +278,52 @@ export async function checkUsageApi(
     throw new Error(`Usage API returned ${response.status}: ${await response.text()}`);
   }
 
-  // The Anthropic OAuth usage API returns NESTED objects:
+  // The Anthropic OAuth usage API returns PERCENT values, not normalized
+  // fractions. Prefer limits[] because its kind labels declare the window:
+  //   session    → 5h cap
+  //   weekly_all → 7d cap
+  // Fallback to nested five_hour/seven_day utilization only as a percent field.
+  // Never infer the unit from magnitude: percent=1 means 1%, not 100%.
+  //
+  // Historical context: the API also returns NESTED objects:
   //   { five_hour: { utilization, resets_at }, seven_day: {...}, ... }
   // The earlier flat-only parsing always returned undefined → normalize → 0
   // → "100% remaining" regardless of real usage. That made the watchdog
   // blind to real burn (it tripped only on ccusage's heuristic) and
-  // hid Sondre's actual quota in the dashboard. Keep flat fallbacks in
-  // case the API ever returns either shape.
+  // hid Sondre's actual quota in the dashboard. Flat fallbacks are still raw
+  // API fields, so they are treated as percent too. Keep dashboard/src/lib/quota.ts
+  // in sync with this source-unit parsing.
   const data = await response.json() as {
-    five_hour?: { utilization?: number };
-    seven_day?: { utilization?: number };
+    limits?: RawUsageLimit[];
+    five_hour?: RawUsageWindow;
+    seven_day?: RawUsageWindow;
     five_hour_utilization?: number;
     seven_day_utilization?: number;
     fiveHourUtilization?: number;
     sevenDayUtilization?: number;
   };
 
-  // Normalize 0–100 → 0.0–1.0 if needed
-  const normalize = (v: number | undefined) => {
-    if (v === undefined) return 0;
-    return v > 1 ? v / 100 : v;
-  };
+  const fiveHourLimit = usageLimit(data.limits, 'session');
+  const sevenDayLimit = usageLimit(data.limits, 'weekly_all');
 
-  const fiveHour = normalize(
-    data.five_hour?.utilization ?? data.five_hour_utilization ?? data.fiveHourUtilization,
-  );
-  const sevenDay = normalize(
-    data.seven_day?.utilization ?? data.seven_day_utilization ?? data.sevenDayUtilization,
-  );
+  const fiveHour = percentToFraction(utilizationPercentFrom(fiveHourLimit))
+    ?? percentToFraction(utilizationPercentFrom(data.five_hour))
+    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization);
+  const sevenDay = percentToFraction(utilizationPercentFrom(sevenDayLimit))
+    ?? percentToFraction(utilizationPercentFrom(data.seven_day))
+    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization);
   const fetchedAt = new Date().toISOString();
 
   const snapshot: UsageSnapshot = {
     account: accountName,
     five_hour_utilization: fiveHour,
     seven_day_utilization: sevenDay,
+    five_hour_severity: fiveHourLimit?.severity ?? data.five_hour?.severity,
+    seven_day_severity: sevenDayLimit?.severity ?? data.seven_day?.severity,
+    five_hour_resets_at: fiveHourLimit?.resets_at ?? data.five_hour?.resets_at,
+    seven_day_resets_at: sevenDayLimit?.resets_at ?? data.seven_day?.resets_at,
+    five_hour_is_active: fiveHourLimit?.is_active ?? data.five_hour?.is_active,
+    seven_day_is_active: sevenDayLimit?.is_active ?? data.seven_day?.is_active,
     fetched_at: fetchedAt,
   };
 
@@ -282,8 +332,8 @@ export async function checkUsageApi(
 
   const store = loadAccounts(ctxRoot);
   if (store && store.accounts[accountName]) {
-    store.accounts[accountName].five_hour_utilization = fiveHour;
-    store.accounts[accountName].seven_day_utilization = sevenDay;
+    if (fiveHour !== undefined) store.accounts[accountName].five_hour_utilization = fiveHour;
+    if (sevenDay !== undefined) store.accounts[accountName].seven_day_utilization = sevenDay;
     saveAccounts(ctxRoot, store);
   }
 
@@ -369,10 +419,18 @@ export async function rotateOAuth(
   const current = store.accounts[currentName];
   if (!current) return { rotated: false, reason: `Active account "${currentName}" not found` };
 
+  if (!opts.force && !hasCompleteUtilization(current)) {
+    return {
+      rotated: false,
+      reason: `Cannot decide whether to rotate account "${currentName}": ${missingUtilizationReason(current)}`,
+    };
+  }
+
   // Check utilization thresholds (or force flag)
   const needsRotation = opts.force ||
-    current.five_hour_utilization >= THRESHOLD_5H ||
-    current.seven_day_utilization >= THRESHOLD_7D;
+    (hasCompleteUtilization(current) &&
+      (current.five_hour_utilization >= THRESHOLD_5H ||
+        current.seven_day_utilization >= THRESHOLD_7D));
 
   if (!needsRotation) {
     return {
@@ -384,7 +442,7 @@ export async function rotateOAuth(
   // Find the next account with lowest 5h utilization
   const candidates = Object.entries(store.accounts)
     .filter(([name]) => name !== currentName)
-    .sort(([, a], [, b]) => a.five_hour_utilization - b.five_hour_utilization);
+    .sort(([, a], [, b]) => utilizationSortValue(a) - utilizationSortValue(b));
 
   if (candidates.length === 0) {
     return { rotated: false, reason: 'No alternate accounts available for rotation' };
@@ -415,14 +473,18 @@ export async function rotateOAuth(
   // PHASE 1: Update accounts.json (active + rotation_log)
   const reloaded = loadAccounts(ctxRoot)!;
   reloaded.active = nextName;
-  reloaded.accounts[nextName].five_hour_utilization = preflight.five_hour_utilization;
-  reloaded.accounts[nextName].seven_day_utilization = preflight.seven_day_utilization;
+  if (preflight.five_hour_utilization !== undefined) {
+    reloaded.accounts[nextName].five_hour_utilization = preflight.five_hour_utilization;
+  }
+  if (preflight.seven_day_utilization !== undefined) {
+    reloaded.accounts[nextName].seven_day_utilization = preflight.seven_day_utilization;
+  }
 
   const logEntry: RotationLogEntry = {
     timestamp: new Date().toISOString(),
     from: currentName,
     to: nextName,
-    reason: opts.reason || buildRotationReason(current),
+    reason: opts.reason || (opts.force ? 'Forced OAuth rotation' : buildRotationReason(current)),
     five_hour_util: current.five_hour_utilization,
     seven_day_util: current.seven_day_utilization,
   };
@@ -445,13 +507,40 @@ export async function rotateOAuth(
 // --- Helpers ---
 
 function buildRotationReason(account: OAuthAccount): string {
+  if (!hasCompleteUtilization(account)) {
+    return `Cannot decide OAuth rotation: ${missingUtilizationReason(account)}`;
+  }
   if (account.five_hour_utilization >= THRESHOLD_5H) {
     return `5h utilization at ${pct(account.five_hour_utilization)} (threshold: ${pct(THRESHOLD_5H)})`;
   }
   return `7d utilization at ${pct(account.seven_day_utilization)} (threshold: ${pct(THRESHOLD_7D)})`;
 }
 
-function pct(v: number): string {
+function hasCompleteUtilization(
+  account: OAuthAccount,
+): account is OAuthAccount & Required<Pick<OAuthAccount, 'five_hour_utilization' | 'seven_day_utilization'>> {
+  return isKnownUtilization(account.five_hour_utilization) && isKnownUtilization(account.seven_day_utilization);
+}
+
+function missingUtilizationReason(account: OAuthAccount): string {
+  const missing: string[] = [];
+  if (!isKnownUtilization(account.five_hour_utilization)) missing.push('missing five_hour_utilization');
+  if (!isKnownUtilization(account.seven_day_utilization)) missing.push('missing seven_day_utilization');
+  return missing.join(', ');
+}
+
+function utilizationSortValue(account: OAuthAccount): number {
+  return isKnownUtilization(account.five_hour_utilization)
+    ? account.five_hour_utilization
+    : Number.POSITIVE_INFINITY;
+}
+
+function isKnownUtilization(v: number | undefined): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function pct(v: number | undefined): string {
+  if (!isKnownUtilization(v)) return 'unknown';
   return `${Math.round(v * 100)}%`;
 }
 

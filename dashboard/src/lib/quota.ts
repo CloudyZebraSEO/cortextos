@@ -27,8 +27,14 @@ const CACHE_DIR = path.join(
 const CACHE_PATH = path.join(CACHE_DIR, 'quota-last-good.json');
 
 export interface QuotaSnapshot {
-  five_hour_remaining_pct: number;
-  seven_day_remaining_pct: number;
+  five_hour_remaining_pct: number | null;
+  seven_day_remaining_pct: number | null;
+  five_hour_severity?: string;
+  seven_day_severity?: string;
+  five_hour_resets_at?: string;
+  seven_day_resets_at?: string;
+  five_hour_is_active?: boolean;
+  seven_day_is_active?: boolean;
   fetched_at: string;
   source: 'env' | 'credentials.json' | 'accounts.json';
 }
@@ -75,6 +81,32 @@ function writeCache(snapshot: QuotaSnapshot): void {
   }
 }
 
+interface RawUsageWindow {
+  utilization?: number;
+  percent?: number;
+  resets_at?: string;
+  severity?: string;
+  is_active?: boolean;
+}
+
+interface RawUsageLimit extends RawUsageWindow {
+  kind?: string;
+}
+
+function usageLimit(limits: RawUsageLimit[] | undefined, kind: string): RawUsageLimit | undefined {
+  return limits?.find((limit) => limit.kind === kind);
+}
+
+function utilizationPercentFrom(window: RawUsageWindow | undefined): number | undefined {
+  if (!window) return undefined;
+  return window.percent ?? window.utilization;
+}
+
+function percentToFraction(v: number | undefined): number | undefined {
+  if (v === undefined || v === null || !Number.isFinite(v)) return undefined;
+  return v / 100;
+}
+
 async function fetchFresh(): Promise<QuotaSnapshot | null> {
   const auth = getOAuthToken();
   if (!auth) return null;
@@ -87,36 +119,51 @@ async function fetchFresh(): Promise<QuotaSnapshot | null> {
   });
   if (!response.ok) return null;
 
-  // The Anthropic OAuth usage API actually returns NESTED objects:
+  // The Anthropic OAuth usage API returns PERCENT values, not normalized
+  // fractions. Keep this in sync with src/bus/oauth.ts: prefer limits[] because
+  // its kind labels declare the window (`session` = 5h, `weekly_all` = 7d),
+  // then fall back to the nested window objects. Never infer units from
+  // magnitude: percent=1 means 1% used / 99% remaining, not 100% used.
+  //
+  // Historical context: the API actually returns NESTED objects:
   //   { five_hour: { utilization: 77.0, resets_at: "..." }, seven_day: {...}, ... }
   // We previously parsed flat fields (five_hour_utilization) which always
   // returned undefined → normalize → 0 → "100% remaining" regardless of
-  // real usage. Hence the "stuck at 100%" UX bug. Keep the flat fallbacks
-  // in case the API ever returns either shape.
+  // real usage. Hence the "stuck at 100%" UX bug. The follow-up bug inferred
+  // the scale from numeric magnitude, so percent=1 rendered "0% remaining."
+  // The property is the API's stated unit, not the numeric magnitude.
   const data = (await response.json()) as {
-    five_hour?: { utilization?: number };
-    seven_day?: { utilization?: number };
+    limits?: RawUsageLimit[];
+    five_hour?: RawUsageWindow;
+    seven_day?: RawUsageWindow;
     five_hour_utilization?: number;
     seven_day_utilization?: number;
     fiveHourUtilization?: number;
     sevenDayUtilization?: number;
   };
 
-  const normalize = (v: number | undefined): number => {
-    if (v === undefined || v === null) return 0;
-    return v > 1 ? v / 100 : v;
-  };
+  const fiveHourLimit = usageLimit(data.limits, 'session');
+  const sevenDayLimit = usageLimit(data.limits, 'weekly_all');
 
-  const fiveH = normalize(
-    data.five_hour?.utilization ?? data.five_hour_utilization ?? data.fiveHourUtilization,
-  );
-  const sevenD = normalize(
-    data.seven_day?.utilization ?? data.seven_day_utilization ?? data.sevenDayUtilization,
-  );
+  const fiveH = percentToFraction(utilizationPercentFrom(fiveHourLimit))
+    ?? percentToFraction(utilizationPercentFrom(data.five_hour))
+    ?? percentToFraction(data.five_hour_utilization ?? data.fiveHourUtilization);
+  const sevenD = percentToFraction(utilizationPercentFrom(sevenDayLimit))
+    ?? percentToFraction(utilizationPercentFrom(data.seven_day))
+    ?? percentToFraction(data.seven_day_utilization ?? data.sevenDayUtilization);
+
+  const remainingPct = (utilization: number | undefined): number | null =>
+    utilization === undefined ? null : Math.round((1 - utilization) * 100);
 
   return {
-    five_hour_remaining_pct: Math.round((1 - fiveH) * 100),
-    seven_day_remaining_pct: Math.round((1 - sevenD) * 100),
+    five_hour_remaining_pct: remainingPct(fiveH),
+    seven_day_remaining_pct: remainingPct(sevenD),
+    five_hour_severity: fiveHourLimit?.severity ?? data.five_hour?.severity,
+    seven_day_severity: sevenDayLimit?.severity ?? data.seven_day?.severity,
+    five_hour_resets_at: fiveHourLimit?.resets_at ?? data.five_hour?.resets_at,
+    seven_day_resets_at: sevenDayLimit?.resets_at ?? data.seven_day?.resets_at,
+    five_hour_is_active: fiveHourLimit?.is_active ?? data.five_hour?.is_active,
+    seven_day_is_active: sevenDayLimit?.is_active ?? data.seven_day?.is_active,
     fetched_at: new Date().toISOString(),
     source: auth.source,
   };
