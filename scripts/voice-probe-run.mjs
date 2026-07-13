@@ -12,11 +12,14 @@
  *   node scripts/voice-probe-run.mjs --interval 300    # supervised loop, seconds
  *   node scripts/voice-probe-run.mjs --once --dry-run  # probe + decide, never heal/alert
  *
- * ⚠️ REBOOT SURVIVAL IS NOT A PROPERTY WE HAVE. pm2 supervises this across daemon
- * restarts and crashes, but `pm2 resurrect` only runs at logon if startup-on-logon is
- * registered — that registration is [HUMAN] task_1781796175349_8324616, blocked 21+
- * days. Until it lands, this monitor dies at reboot and stays dead, silently, which
- * is exactly the outage class it exists to prevent. Do not claim otherwise.
+ * ⚠️ REBOOT SURVIVAL: the pm2 startup task IS installed and has run. Scheduled task
+ * `PM2 Resurrect` exists, Enabled, logon-triggered, lastRun 2026-07-09 rc=0 (verified
+ * 2026-07-10 via Get-ScheduledTask under a positive control). So `pm2 resurrect` runs
+ * at logon and the fleet returns after reboot. This monitor's OWN reboot dependency is
+ * a one-time `pm2 save` AFTER `pm2 start` — because it is absent from dump.pm2 (the
+ * snapshot resurrect restores), not because any startup task is missing. That is an
+ * ACTIVATION step, not a merge step. ("The task is registered" is a proxy for "the
+ * monitor comes back": the snapshot can be stale — so save after start.)
  *
  * ⚠️ Never start this under pm2 with `--update-env`: that flag leaked a stale
  * User-scope CLAUDE_CODE_OAUTH_TOKEN into the daemon env and caused the 2026-06-17
