@@ -14,7 +14,7 @@
  * Write always goes through atomicWriteSync (mkdir + tmp rename).
  */
 
-import { existsSync, readFileSync, mkdirSync } from 'fs';
+import { appendFileSync, existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import type { CronDefinition, CronExecutionLogEntry } from '../types/index.js';
 import { CRONS_DIRECTORY, CRONS_FILENAME, cronExecutionLogPathFor } from './crons-schema.js';
@@ -30,6 +30,34 @@ interface CronsFile {
   updated_at: string;
   crons: CronDefinition[];
 }
+
+interface CronWriteOptions {
+  /** Operation/caller label written to the audit log. */
+  operation?: string;
+  /** Explicitly permits non-empty -> empty writes, used for legitimate final removals. */
+  allowEmpty?: boolean;
+  /** Human-readable reason written to the audit log. */
+  reason?: string;
+}
+
+interface CronRegistryAuditEvent {
+  timestamp: string;
+  agent: string;
+  status: 'allowed' | 'blocked';
+  operation: string;
+  reason?: string;
+  pid: number;
+  argv: string[];
+  old_count: number;
+  new_count: number;
+  old_names: string[];
+  new_names: string[];
+  added_names: string[];
+  removed_names: string[];
+  caller_stack: string[];
+}
+
+const CRON_REGISTRY_AUDIT_FILENAME = 'cron-registry-audit.jsonl';
 
 /**
  * Resolve the absolute path to an agent's crons.json.
@@ -58,6 +86,67 @@ function lockDirFor(agentName: string): string {
   const dir = dirname(cronsFilePath(agentName));
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+function auditFilePath(agentName: string): string {
+  return join(dirname(cronsFilePath(agentName)), CRON_REGISTRY_AUDIT_FILENAME);
+}
+
+function cronNames(crons: CronDefinition[]): string[] {
+  return crons.map(c => c.name).sort((a, b) => a.localeCompare(b));
+}
+
+function diffNames(before: string[], after: string[]): { added: string[]; removed: string[] } {
+  const beforeSet = new Set(before);
+  const afterSet = new Set(after);
+  return {
+    added: after.filter(name => !beforeSet.has(name)),
+    removed: before.filter(name => !afterSet.has(name)),
+  };
+}
+
+function callerStack(): string[] {
+  return (new Error().stack ?? '')
+    .split('\n')
+    .slice(2, 9)
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+function appendCronRegistryAudit(agentName: string, event: CronRegistryAuditEvent): void {
+  const filePath = auditFilePath(agentName);
+  mkdirSync(dirname(filePath), { recursive: true });
+  appendFileSync(filePath, `${JSON.stringify(event)}\n`, 'utf-8');
+}
+
+function buildCronRegistryAuditEvent(
+  agentName: string,
+  oldCrons: CronDefinition[],
+  newCrons: CronDefinition[],
+  status: 'allowed' | 'blocked',
+  options: CronWriteOptions,
+  fallbackReason?: string,
+): CronRegistryAuditEvent {
+  const oldNames = cronNames(oldCrons);
+  const newNames = cronNames(newCrons);
+  const { added, removed } = diffNames(oldNames, newNames);
+
+  return {
+    timestamp: new Date().toISOString(),
+    agent: agentName,
+    status,
+    operation: options.operation ?? 'writeCrons',
+    reason: options.reason ?? fallbackReason,
+    pid: process.pid,
+    argv: [...process.argv],
+    old_count: oldCrons.length,
+    new_count: newCrons.length,
+    old_names: oldNames,
+    new_names: newNames,
+    added_names: added,
+    removed_names: removed,
+    caller_stack: callerStack(),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -194,8 +283,40 @@ export function readCrons(agentName: string): CronDefinition[] {
  * preserved as `crons.json.bak` before the new file is written.  This enables
  * automatic recovery in `readCrons()` on parse failure.
  */
-export function writeCrons(agentName: string, crons: CronDefinition[]): void {
+export function writeCrons(
+  agentName: string,
+  crons: CronDefinition[],
+  options: CronWriteOptions = {},
+): void {
   const filePath = cronsFilePath(agentName);
+  const oldCrons = readCronsWithStatus(agentName).crons;
+  const emptyOverwriteBlocked =
+    crons.length === 0 &&
+    oldCrons.length > 0 &&
+    options.allowEmpty !== true;
+
+  if (emptyOverwriteBlocked) {
+    appendCronRegistryAudit(
+      agentName,
+      buildCronRegistryAuditEvent(
+        agentName,
+        oldCrons,
+        crons,
+        'blocked',
+        options,
+        'empty-over-nonempty-without-explicit-allow',
+      ),
+    );
+    throw new Error(
+      `refusing to write empty crons over ${oldCrons.length} existing cron(s) for agent "${agentName}"`
+    );
+  }
+
+  appendCronRegistryAudit(
+    agentName,
+    buildCronRegistryAuditEvent(agentName, oldCrons, crons, 'allowed', options),
+  );
+
   const envelope: CronsFile = {
     updated_at: new Date().toISOString(),
     crons,
@@ -215,7 +336,10 @@ export function addCron(agentName: string, cron: CronDefinition): void {
     if (collision !== undefined) {
       throw new Error(`cron "${cron.name}" already exists for agent "${agentName}"`);
     }
-    writeCrons(agentName, [...existing, cron]);
+    writeCrons(agentName, [...existing, cron], {
+      operation: 'addCron',
+      reason: `add:${cron.name}`,
+    });
   });
 }
 
@@ -233,7 +357,11 @@ export function removeCron(agentName: string, name: string): boolean {
       return false;
     }
     const updated = [...existing.slice(0, idx), ...existing.slice(idx + 1)];
-    writeCrons(agentName, updated);
+    writeCrons(agentName, updated, {
+      operation: 'removeCron',
+      allowEmpty: true,
+      reason: `remove:${name}`,
+    });
     return true;
   });
 }
@@ -261,7 +389,10 @@ export function updateCron(
     const updated = existing.map((c, i) =>
       i === idx ? { ...c, ...patch, name: c.name } : c
     );
-    writeCrons(agentName, updated);
+    writeCrons(agentName, updated, {
+      operation: 'updateCron',
+      reason: `update:${name}`,
+    });
     return true;
   });
 }

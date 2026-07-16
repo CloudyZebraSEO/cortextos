@@ -235,6 +235,48 @@ describe('writeCrons + readCrons roundtrip', () => {
     expect(readCrons('boris')).toEqual([]);
   });
 
+  it('refuses a direct empty overwrite of a non-empty registry and audits the blocked write', async () => {
+    const { readCrons, writeCrons } = await importCrons();
+
+    writeCrons('boris', [makeHeartbeat(), makeAltCron('autoresearch')]);
+
+    expect(() => writeCrons('boris', [])).toThrowError(
+      'refusing to write empty crons over 2 existing cron(s) for agent "boris"'
+    );
+
+    expect(readCrons('boris').map(c => c.name)).toEqual(['heartbeat', 'autoresearch']);
+
+    const auditPath = join(
+      tmpRoot,
+      '.cortextOS',
+      'state',
+      'agents',
+      'boris',
+      'cron-registry-audit.jsonl',
+    );
+    const auditEvents = readFileSync(auditPath, 'utf-8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as {
+        status: string;
+        operation: string;
+        old_count: number;
+        new_count: number;
+        removed_names: string[];
+        reason?: string;
+      });
+
+    const blocked = auditEvents.at(-1);
+    expect(blocked).toMatchObject({
+      status: 'blocked',
+      operation: 'writeCrons',
+      old_count: 2,
+      new_count: 0,
+      removed_names: ['autoresearch', 'heartbeat'],
+      reason: 'empty-over-nonempty-without-explicit-allow',
+    });
+  });
+
   it('creates the directory if it does not exist', async () => {
     const { readCrons, writeCrons } = await importCrons();
 
@@ -337,6 +379,35 @@ describe('removeCron', () => {
     const result = removeCron('boris', 'heartbeat');
     expect(result).toBe(true);
     expect(readCrons('boris')).toEqual([]);
+
+    const auditPath = join(
+      tmpRoot,
+      '.cortextOS',
+      'state',
+      'agents',
+      'boris',
+      'cron-registry-audit.jsonl',
+    );
+    const auditEvents = readFileSync(auditPath, 'utf-8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as {
+        status: string;
+        operation: string;
+        old_count: number;
+        new_count: number;
+        removed_names: string[];
+        reason?: string;
+      });
+
+    expect(auditEvents.at(-1)).toMatchObject({
+      status: 'allowed',
+      operation: 'removeCron',
+      old_count: 1,
+      new_count: 0,
+      removed_names: ['heartbeat'],
+      reason: 'remove:heartbeat',
+    });
   });
 
   it('removes only the targeted cron, leaving others intact', async () => {
