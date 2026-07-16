@@ -321,7 +321,10 @@ function runMigrationCore(
   // Read config.json — no-op on missing file
   if (!existsSync(configJsonPath)) {
     log(`No config.json found for "${agentName}" at ${configJsonPath} — writing empty crons.json + marker`);
-    writeCrons(agentName, []);
+    writeCrons(agentName, [], {
+      operation: 'cronMigration',
+      reason: 'no-config',
+    });
     writeMarker(ctxRoot, agentName);
     return { agentName, status: 'no-config' };
   }
@@ -336,7 +339,10 @@ function runMigrationCore(
       `WARNING: failed to parse config.json for "${agentName}" — writing empty crons.json + marker. ` +
         `Error: ${err instanceof Error ? err.message : String(err)}`,
     );
-    writeCrons(agentName, []);
+    writeCrons(agentName, [], {
+      operation: 'cronMigration',
+      reason: 'config-parse-failed',
+    });
     writeMarker(ctxRoot, agentName);
     return { agentName, status: 'no-crons' };
   }
@@ -354,7 +360,10 @@ function runMigrationCore(
 
   if (configCrons.length === 0) {
     log(`No crons array in config.json for "${agentName}" — writing empty crons.json + marker`);
-    writeCrons(agentName, []);
+    writeCrons(agentName, [], {
+      operation: 'cronMigration',
+      reason: 'no-config-crons',
+    });
     writeMarker(ctxRoot, agentName);
     return { agentName, status: 'no-crons' };
   }
@@ -375,7 +384,10 @@ function runMigrationCore(
   }
 
   // Write crons.json atomically and set marker
-  writeCrons(agentName, converted);
+  writeCrons(agentName, converted, {
+    operation: 'cronMigration',
+    reason: 'migrated-config-crons',
+  });
   writeMarker(ctxRoot, agentName);
 
   log(
