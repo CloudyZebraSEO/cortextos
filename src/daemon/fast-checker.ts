@@ -304,9 +304,19 @@ export class FastChecker {
    * inbox, so two same-instant fires both deliver (sequentially when idle) instead of
    * the second being dropped. Returns durable-persistence success.
    */
-  queueCronMessage(formatted: string): boolean {
+  queueCronMessage(
+    formatted: string,
+    options: { requireDurable?: boolean } = {},
+  ): boolean {
     const pid = `cron-${++this.pendingCronSeq}`;
     const persisted = this.persistPendingCron({ pid, formatted });
+    if (!persisted && options.requireDurable === true) {
+      // persistPendingCron adds to the durable map before flushing. Roll back
+      // that in-memory entry so a scheduler retry cannot later persist both the
+      // failed attempt and the retry as duplicate prompts.
+      this.pendingCronDurable.delete(pid);
+      return false;
+    }
     this.cronMessages.push({ formatted, pid });
     return persisted;
   }

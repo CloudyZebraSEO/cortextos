@@ -2026,18 +2026,30 @@ export class AgentManager {
       // Without the salt, every recurring cron after its first fire would be
       // dedup-rejected and treated as a dispatch failure.
       const firedAt = new Date().toISOString();
-      const injection = `[CRON FIRED ${firedAt}] ${cron.name}: ${prompt}`;
+      const entry = this.agents.get(agentName);
+      if (!entry?.checker) {
+        throw new Error(`agent "${agentName}" not in registry / no fast-checker — cannot queue cron "${cron.name}"`);
+      }
+      const cronDeliveryV2Enabled =
+        entry.process.getConfig?.().cron_delivery_v2_enabled === true;
+      const injectionBody = `[CRON FIRED ${firedAt}] ${cron.name}: ${prompt}`;
+      const injection = cronDeliveryV2Enabled
+        ? `${injectionBody.replace(/(?:\r?\n)+$/, '')}\n`
+        : injectionBody;
       // Route through the agent's FastChecker durable cron queue rather than a direct
       // PTY inject. Crons are background traffic: the queue holds them while the agent
       // is mid-turn, re-queues if delivery defers, and delivers when idle. This fixes
       // the same-instant collision where two crons firing together (e.g. a */30
       // watchdog at :00 + a weekly cron at :00) dropped the second prompt, because the
       // old direct inject had no hold/re-queue (atlas, task_1782126296924).
-      const entry = this.agents.get(agentName);
-      if (!entry?.checker) {
-        throw new Error(`agent "${agentName}" not in registry / no fast-checker — cannot queue cron "${cron.name}"`);
+      const persisted = entry.checker.queueCronMessage(injection, {
+        requireDurable: cronDeliveryV2Enabled,
+      });
+      if (cronDeliveryV2Enabled && !persisted) {
+        throw new Error(
+          `failed to persist cron prompt for agent "${agentName}" (cron "${cron.name}")`,
+        );
       }
-      entry.checker.queueCronMessage(injection);
     };
 
     const scheduler = new CronScheduler({

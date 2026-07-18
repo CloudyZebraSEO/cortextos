@@ -207,6 +207,13 @@ export interface AgentConfig {
   /** Grace after spawn during which liveness watchdog will not restart. Default: 300000. */
   liveness_post_spawn_grace_ms?: number;
   /**
+   * Opt in to strict daemon cron delivery boundaries and durable enqueue.
+   * When true, cron prompts end with exactly one newline and a persistence
+   * failure rejects the scheduler fire instead of falling back to memory only.
+   * Default: false (flag-gated rollout).
+   */
+  cron_delivery_v2_enabled?: boolean;
+  /**
    * Fallback context window cap (tokens) for codex-app-server agents when the
    * server's `thread/tokenUsage/updated` event reports `modelContextWindow=null`.
    * Defaults to 256000 when unset. Only applied to the codex-app-server runtime.
