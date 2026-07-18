@@ -277,6 +277,31 @@ describe('writeCrons + readCrons roundtrip', () => {
     });
   });
 
+  it('leaves crons.json byte-for-byte unchanged after a blocked empty overwrite', async () => {
+    const { writeCrons } = await importCrons();
+    const cronsPath = join(
+      tmpRoot,
+      '.cortextOS',
+      'state',
+      'agents',
+      'boris',
+      'crons.json',
+    );
+
+    writeCrons('boris', [makeHeartbeat(), makeAltCron('autoresearch')]);
+    const before = readFileSync(cronsPath);
+
+    try {
+      writeCrons('boris', []);
+    } catch {
+      // The companion test pins the thrown error. This assertion independently
+      // proves that the real writer did not alter even one registry byte.
+    }
+
+    const after = readFileSync(cronsPath);
+    expect(after).toEqual(before);
+  });
+
   it('creates the directory if it does not exist', async () => {
     const { readCrons, writeCrons } = await importCrons();
 
