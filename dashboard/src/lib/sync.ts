@@ -51,9 +51,9 @@ export function syncTasks(org: string): number {
 
   const upsert = db.prepare(`
     INSERT OR REPLACE INTO tasks
-      (id, title, description, status, priority, assignee, org, project, needs_approval, created_at, updated_at, completed_at, notes, source_file)
+      (id, title, description, status, priority, assignee, org, project, needs_approval, created_at, updated_at, completed_at, last_surfaced_at, notes, source_file)
     VALUES
-      (@id, @title, @description, @status, @priority, @assignee, @org, @project, @needs_approval, @created_at, @updated_at, @completed_at, @notes, @source_file)
+      (@id, @title, @description, @status, @priority, @assignee, @org, @project, @needs_approval, @created_at, @updated_at, @completed_at, @last_surfaced_at, @notes, @source_file)
   `);
 
   const files = fs.readdirSync(taskDir).filter((f) => f.endsWith('.json'));
@@ -83,6 +83,7 @@ export function syncTasks(org: string): number {
           created_at: task.created_at ?? new Date().toISOString(),
           updated_at: task.updated_at ?? null,
           completed_at: task.completed_at ?? null,
+          last_surfaced_at: task.last_surfaced_at ?? null,
           notes: task.notes ?? null,
           source_file: filePath,
         });

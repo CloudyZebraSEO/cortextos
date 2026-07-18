@@ -32,6 +32,7 @@ function createBackdatedTask(
     updated_at: overrides.updated_at ?? now,
     completed_at: overrides.completed_at ?? null,
     due_date: overrides.due_date ?? null,
+    ...(overrides.last_surfaced_at ? { last_surfaced_at: overrides.last_surfaced_at } : {}),
     archived: overrides.archived ?? false,
   };
   atomicWriteSync(join(paths.taskDir, `${task.id}.json`), JSON.stringify(task));
@@ -217,6 +218,7 @@ describe('Advanced Task Management', () => {
 
   describe('checkHumanTasks', () => {
     it('finds human-assigned stale tasks', () => {
+      const surfacedAt = hoursAgo(2);
       createBackdatedTask(paths, {
         id: 'task_020_020',
         title: 'Human task old',
@@ -224,6 +226,7 @@ describe('Advanced Task Management', () => {
         assigned_to: 'human',
         created_at: hoursAgo(25),
         updated_at: hoursAgo(25),
+        last_surfaced_at: surfacedAt,
       });
       createBackdatedTask(paths, {
         id: 'task_021_021',
@@ -254,6 +257,7 @@ describe('Advanced Task Management', () => {
       expect(humanTasks.length).toBe(2);
       const ids = humanTasks.map(t => t.id).sort();
       expect(ids).toEqual(['task_020_020', 'task_021_021']);
+      expect(humanTasks.find(t => t.id === 'task_020_020')?.last_surfaced_at).toBe(surfacedAt);
     });
   });
 });

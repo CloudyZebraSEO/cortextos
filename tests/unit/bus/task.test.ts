@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { createTask, updateTask, completeTask, claimTask, readTaskAudit, checkTaskDependencies, compactTasks, listTasks, findTaskFile, archiveTasks } from '../../../src/bus/task';
+import { createTask, updateTask, completeTask, claimTask, readTaskAudit, checkTaskDependencies, compactTasks, listTasks, findTaskFile, archiveTasks, markTaskSurfaced } from '../../../src/bus/task';
 import type { BusPaths } from '../../../src/types';
 
 describe('Task Management', () => {
@@ -99,6 +99,33 @@ describe('Task Management', () => {
 
       const content = JSON.parse(readFileSync(join(paths.taskDir, `${taskId}.json`), 'utf-8'));
       expect(content.status).toBe('in_progress');
+    });
+  });
+
+  describe('markTaskSurfaced', () => {
+    it('records last_surfaced_at without changing updated_at', () => {
+      const taskId = createTask(paths, 'paul', 'acme', 'Human follow-up', {
+        assignee: 'human',
+      });
+      const before = JSON.parse(readFileSync(join(paths.taskDir, `${taskId}.json`), 'utf-8'));
+      const surfacedAt = '2026-07-18T05:00:00Z';
+
+      const surfaced = markTaskSurfaced(paths, taskId, 'aurex', surfacedAt);
+      const after = JSON.parse(readFileSync(join(paths.taskDir, `${taskId}.json`), 'utf-8'));
+
+      expect(surfaced.last_surfaced_at).toBe(surfacedAt);
+      expect(after.last_surfaced_at).toBe(surfacedAt);
+      expect(after.updated_at).toBe(before.updated_at);
+      const audit = readTaskAudit(paths, taskId);
+      expect(audit.map((entry) => entry.event)).toEqual(['create', 'surface']);
+      expect(audit[1].agent).toBe('aurex');
+    });
+
+    it('rejects invalid surfaced timestamps', () => {
+      const taskId = createTask(paths, 'paul', 'acme', 'Human follow-up', {
+        assignee: 'human',
+      });
+      expect(() => markTaskSurfaced(paths, taskId, 'aurex', 'not-a-date')).toThrow(/Invalid surfacedAt/);
     });
   });
 

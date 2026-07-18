@@ -366,13 +366,47 @@ export function updateTask(
 }
 
 /**
+ * Record that a task was surfaced to a human/operator without claiming that
+ * task content or progress changed. That means last_surfaced_at intentionally
+ * does NOT update updated_at; suppression logic can use the surfaced timestamp
+ * while stale/change detectors keep reading real task progress.
+ */
+export function markTaskSurfaced(
+  paths: BusPaths,
+  taskId: string,
+  agent: string,
+  surfacedAt: string = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+): Task {
+  const filePath = findTaskFile(paths, taskId);
+  if (!filePath) {
+    throw new Error(
+      `Task ${taskId} not found in any org under ${paths.ctxRoot}/orgs/`,
+    );
+  }
+  if (Number.isNaN(Date.parse(surfacedAt))) {
+    throw new Error(`Invalid surfacedAt timestamp: ${surfacedAt}`);
+  }
+
+  let task: Task;
+  try {
+    task = JSON.parse(readFileSync(filePath, 'utf-8')) as Task;
+    task.last_surfaced_at = surfacedAt;
+    atomicWriteSync(filePath, JSON.stringify(task));
+  } catch (err) {
+    throw new Error(`Task ${taskId} surface update failed: ${err}`);
+  }
+  appendTaskAudit(paths, taskId, { event: 'surface', agent, note: surfacedAt });
+  return task;
+}
+
+/**
  * One audit entry written to a task's append-only JSONL log. Every
  * status transition, claim, and completion emits one of these so the
  * full lifecycle can be replayed from disk.
  */
 export interface TaskAuditEntry {
   ts: string; // ISO 8601
-  event: 'create' | 'claim' | 'update' | 'complete';
+  event: 'create' | 'claim' | 'update' | 'complete' | 'surface';
   agent: string; // who caused the event
   from?: TaskStatus;
   to?: TaskStatus;

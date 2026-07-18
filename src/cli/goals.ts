@@ -1,7 +1,10 @@
 import { Command } from 'commander';
 import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
+import { logEvent } from '../bus/event.js';
+import type { AgentConfig, BusPaths } from '../types/index.js';
 import { atomicWriteSync } from '../utils/atomic.js';
+import { resolvePaths } from '../utils/paths.js';
 
 const NAME_RE = /^[A-Za-z0-9_-]+$/;
 
@@ -134,6 +137,129 @@ interface StagingAgent { focus?: string; goals?: string[]; bottleneck?: string; 
 interface Staging { daily_focus?: string; agents?: Record<string, StagingAgent>; }
 
 export interface CascadeResult { exitCode: number; out: string[]; err: string[]; }
+export interface CascadeReceiptOptions {
+  enabled: boolean;
+  paths: BusPaths;
+  agentName: string;
+}
+
+export interface CascadeReceiptCheckResult {
+  exitCode: number;
+  out: string[];
+  err: string[];
+  found: boolean;
+  alarmed: boolean;
+}
+
+function readAgentConfig(frameworkRoot: string, org: string, agentName: string): AgentConfig | null {
+  const configPath = join(frameworkRoot, 'orgs', org, 'agents', agentName, 'config.json');
+  if (!existsSync(configPath)) return null;
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf-8')) as AgentConfig;
+  } catch {
+    return null;
+  }
+}
+
+export function isCascadeReceiptEnabled(frameworkRoot: string, org: string, agentName: string): boolean {
+  return readAgentConfig(frameworkRoot, org, agentName)?.ecosystem?.cascade_receipt?.enabled === true;
+}
+
+function emitCascadeReceipt(
+  org: string,
+  targets: string[],
+  timestamp: string,
+  receipt: CascadeReceiptOptions,
+): void {
+  if (!receipt.enabled) return;
+  logEvent(receipt.paths, receipt.agentName, org, 'action', 'cascade_receipt', 'info', {
+    type: 'cascade_receipt',
+    targets,
+    timestamp,
+  });
+}
+
+function eventMatchesCascadeReceipt(event: Record<string, unknown>, org: string, expectedMs: number, deadlineMs: number): boolean {
+  if (event.org !== org) return false;
+  if (event.event !== 'cascade_receipt') return false;
+  const metadata = event.metadata as Record<string, unknown> | undefined;
+  if (metadata?.type !== 'cascade_receipt') return false;
+  const rawTs = typeof metadata.timestamp === 'string' ? metadata.timestamp : event.timestamp;
+  const ts = typeof rawTs === 'string' ? Date.parse(rawTs) : NaN;
+  return !Number.isNaN(ts) && ts >= expectedMs && ts <= deadlineMs;
+}
+
+export function checkCascadeReceipt(
+  paths: BusPaths,
+  options: {
+    org: string;
+    expectedAt: string;
+    windowMinutes: number;
+    nowMs?: number;
+    alarmAgentName?: string;
+  },
+): CascadeReceiptCheckResult {
+  const out: string[] = [];
+  const err: string[] = [];
+  const expectedMs = Date.parse(options.expectedAt);
+  if (Number.isNaN(expectedMs)) {
+    err.push(`Error: invalid expectedAt: ${options.expectedAt}`);
+    return { exitCode: 1, out, err, found: false, alarmed: false };
+  }
+  if (!Number.isFinite(options.windowMinutes) || options.windowMinutes <= 0) {
+    err.push('Error: windowMinutes must be a positive number');
+    return { exitCode: 1, out, err, found: false, alarmed: false };
+  }
+
+  const deadlineMs = expectedMs + options.windowMinutes * 60_000;
+  const nowMs = options.nowMs ?? Date.now();
+  const eventsRoot = join(paths.analyticsDir, 'events');
+  let found = false;
+
+  if (existsSync(eventsRoot)) {
+    for (const entry of readdirSync(eventsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const agentEventsDir = join(eventsRoot, entry.name);
+      for (const file of readdirSync(agentEventsDir).filter((f) => f.endsWith('.jsonl'))) {
+        const lines = readFileSync(join(agentEventsDir, file), 'utf-8').split('\n');
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const event = JSON.parse(line) as Record<string, unknown>;
+            if (eventMatchesCascadeReceipt(event, options.org, expectedMs, deadlineMs)) {
+              found = true;
+              break;
+            }
+          } catch {
+            // Corrupt event lines should not block scanning surrounding receipts.
+          }
+        }
+        if (found) break;
+      }
+      if (found) break;
+    }
+  }
+
+  if (found) {
+    out.push(`cascade_receipt found for ${options.org}`);
+    return { exitCode: 0, out, err, found: true, alarmed: false };
+  }
+  if (nowMs < deadlineMs) {
+    out.push(`cascade_receipt not found yet; still inside ${options.windowMinutes}m window`);
+    return { exitCode: 0, out, err, found: false, alarmed: false };
+  }
+
+  const checkedAt = new Date(nowMs).toISOString();
+  const agentName = options.alarmAgentName ?? 'goals-cascade';
+  logEvent(paths, agentName, options.org, 'error', 'cascade_receipt_missing', 'error', {
+    type: 'cascade_receipt_missing',
+    expected_at: options.expectedAt,
+    window_minutes: options.windowMinutes,
+    checked_at: checkedAt,
+  });
+  err.push(`FAILED — cascade_receipt missing for ${options.org} after ${options.windowMinutes}m window`);
+  return { exitCode: 1, out, err, found: false, alarmed: true };
+}
 
 /**
  * Core of `goals cascade` — pure-ish (no process.exit / no console). Returns an
@@ -142,7 +268,7 @@ export interface CascadeResult { exitCode: number; out: string[]; err: string[];
  */
 export function runCascade(
   frameworkRoot: string,
-  options: { input: string; org: string; dryRun?: boolean },
+  options: { input: string; org: string; dryRun?: boolean; cascadeReceipt?: CascadeReceiptOptions },
 ): CascadeResult {
   const out: string[] = [];
   const err: string[] = [];
@@ -254,6 +380,14 @@ export function runCascade(
   for (const r of report) out.push(`  ${r.ok ? '✓' : '✗'} ${r.name} — ${r.reason}`);
   const stale = report.filter((r) => !r.ok);
   if (stale.length === 0) {
+    try {
+      if (options.cascadeReceipt?.enabled) {
+        emitCascadeReceipt(options.org, staged.map(([name]) => name).sort(), nowIso, options.cascadeReceipt);
+      }
+    } catch (e) {
+      err.push(`FAILED — cascade_receipt event failed: ${e instanceof Error ? e.message : String(e)}`);
+      return { exitCode: 1, out, err };
+    }
     out.push(`cascaded ${staged.length}/${staged.length}, verified all fresh (org + ${roster.length} roster agents)`);
     return { exitCode: 0, out, err };
   }
@@ -269,7 +403,42 @@ goalsCommand
   .option('--dry-run', 'Validate and print the plan; make no writes')
   .action((options: { input: string; org: string; dryRun?: boolean }) => {
     const frameworkRoot = process.env.CTX_FRAMEWORK_ROOT || process.cwd();
-    const r = runCascade(frameworkRoot, options);
+    const agentName = process.env.CTX_AGENT_NAME || 'goals-cascade';
+    const instanceId = process.env.CTX_INSTANCE_ID || 'default';
+    const enabled = isCascadeReceiptEnabled(frameworkRoot, options.org, agentName);
+    const r = runCascade(frameworkRoot, {
+      ...options,
+      cascadeReceipt: {
+        enabled,
+        paths: resolvePaths(agentName, instanceId, options.org),
+        agentName,
+      },
+    });
+    for (const l of r.out) console.log(l);
+    for (const l of r.err) process.stderr.write(l + '\n');
+    process.exit(r.exitCode);
+  });
+
+goalsCommand
+  .command('check-cascade-receipt')
+  .description('Check that a goal cascade receipt event landed inside the expected window')
+  .requiredOption('--org <org>', 'Org name')
+  .requiredOption('--expected-at <iso>', 'Expected cascade window start as ISO timestamp')
+  .option('--window-minutes <minutes>', 'Allowed receipt window after expected-at', '90')
+  .action((options: { org: string; expectedAt: string; windowMinutes: string }) => {
+    const frameworkRoot = process.env.CTX_FRAMEWORK_ROOT || process.cwd();
+    const agentName = process.env.CTX_AGENT_NAME || 'goals-cascade';
+    const instanceId = process.env.CTX_INSTANCE_ID || 'default';
+    if (!isCascadeReceiptEnabled(frameworkRoot, options.org, agentName)) {
+      console.log('cascade_receipt disabled');
+      process.exit(0);
+    }
+    const r = checkCascadeReceipt(resolvePaths(agentName, instanceId, options.org), {
+      org: options.org,
+      expectedAt: options.expectedAt,
+      windowMinutes: Number(options.windowMinutes),
+      alarmAgentName: agentName,
+    });
     for (const l of r.out) console.log(l);
     for (const l of r.err) process.stderr.write(l + '\n');
     process.exit(r.exitCode);

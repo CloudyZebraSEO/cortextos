@@ -55,6 +55,12 @@ export interface Task {
   updated_at: string; // ISO 8601
   completed_at: string | null;
   due_date: string | null;
+  /**
+   * Last time this task was surfaced to a human/operator. This is deliberately
+   * separate from updated_at: surfacing a stale human task is not task progress
+   * and must not reset stale/change detectors.
+   */
+  last_surfaced_at?: string;
   archived: boolean;
   result?: string;
   /** Linked deliverables (files saved via `cortextos bus save-output`). */
@@ -152,6 +158,8 @@ export interface EcosystemConfig {
   catalog_browse?: EcosystemFeatureConfig;
   /** On-demand workflow to publish custom skills/templates to the community catalog. */
   community_publish?: EcosystemFeatureConfig;
+  /** Goal cascade receipt event + missing-receipt probe. Disabled by default. */
+  cascade_receipt?: EcosystemFeatureConfig;
 }
 
 export interface AgentConfig {

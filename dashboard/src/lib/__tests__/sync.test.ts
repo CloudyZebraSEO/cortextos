@@ -74,12 +74,14 @@ describe('syncTasks', () => {
   });
 
   it('syncs a task JSON file into SQLite', () => {
+    const surfacedAt = '2026-07-18T05:00:00Z';
     writeJSON('orgs/testorg/tasks/task-1.json', {
       id: 'task-1',
       title: 'Test Task',
       status: 'pending',
       priority: 'high',
       created_at: '2025-01-01T00:00:00Z',
+      last_surfaced_at: surfacedAt,
     });
 
     const count = syncTasks('testorg');
@@ -91,6 +93,7 @@ describe('syncTasks', () => {
     expect(row.status).toBe('pending');
     expect(row.priority).toBe('high');
     expect(row.org).toBe('testorg');
+    expect(row.last_surfaced_at).toBe(surfacedAt);
   });
 
   it('skips unchanged files on re-sync (mtime check)', () => {

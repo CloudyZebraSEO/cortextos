@@ -10,10 +10,11 @@
  * framework root, so exit codes + on-disk state are asserted without spawning.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, utimesSync } from 'fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { runCascade } from '../../../src/cli/goals';
+import { checkCascadeReceipt, runCascade } from '../../../src/cli/goals';
+import type { BusPaths } from '../../../src/types';
 
 const ORG = 'testorg';
 let root: string;
@@ -44,6 +45,29 @@ function happyStaging(agents: string[]): unknown {
   const a: Record<string, unknown> = {};
   for (const n of agents) a[n] = { focus: `focus ${n}`, goals: [`g1 ${n}`, `g2 ${n}`], bottleneck: '' };
   return { daily_focus: 'ship the thing today', agents: a };
+}
+
+function makePaths(agent = 'oracle'): BusPaths {
+  return {
+    ctxRoot: root,
+    inbox: join(root, 'inbox', agent),
+    inflight: join(root, 'inflight', agent),
+    processed: join(root, 'processed', agent),
+    logDir: join(root, 'logs', agent),
+    stateDir: join(root, 'state', agent),
+    taskDir: join(root, 'orgs', ORG, 'tasks'),
+    approvalDir: join(root, 'orgs', ORG, 'approvals'),
+    analyticsDir: join(root, 'orgs', ORG, 'analytics'),
+    deliverablesDir: join(root, 'orgs', ORG, 'deliverables'),
+  };
+}
+
+function readEvents(paths: BusPaths, agent: string): Array<Record<string, any>> {
+  const dir = join(paths.analyticsDir, 'events', agent);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => f.endsWith('.jsonl'))
+    .flatMap((f) => readFileSync(join(dir, f), 'utf-8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)));
 }
 
 beforeEach(() => {
@@ -150,5 +174,70 @@ describe('goals cascade — runCascade', () => {
     // pre-existing file untouched + still valid JSON (never half-written)
     expect(readFileSync(gjPath, 'utf-8')).toBe(seeded);
     expect(() => JSON.parse(readFileSync(gjPath, 'utf-8'))).not.toThrow();
+  });
+
+  it('8. enabled cascade receipts are emitted only after successful whole-roster verification', () => {
+    const roster = ['aurex', 'oracle', 'codex'];
+    roster.forEach((n) => addAgent(n));
+    const input = writeStaging(happyStaging(roster));
+    const paths = makePaths('oracle');
+
+    const r = runCascade(root, {
+      input,
+      org: ORG,
+      cascadeReceipt: { enabled: true, paths, agentName: 'oracle' },
+    });
+
+    expect(r.exitCode).toBe(0);
+    const receipt = readEvents(paths, 'oracle').find((e) => e.event === 'cascade_receipt');
+    expect(receipt).toBeTruthy();
+    expect(receipt?.category).toBe('action');
+    expect(receipt?.severity).toBe('info');
+    expect(receipt?.metadata).toMatchObject({
+      type: 'cascade_receipt',
+      targets: ['aurex', 'codex', 'oracle'],
+    });
+    expect(typeof receipt?.metadata.timestamp).toBe('string');
+  });
+
+  it('9. dry-run does not emit cascade receipts even when receipt flag is enabled', () => {
+    const roster = ['aurex', 'oracle'];
+    roster.forEach((n) => addAgent(n, true));
+    const input = writeStaging(happyStaging(roster));
+    const paths = makePaths('oracle');
+
+    const r = runCascade(root, {
+      input,
+      org: ORG,
+      dryRun: true,
+      cascadeReceipt: { enabled: true, paths, agentName: 'oracle' },
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(readEvents(paths, 'oracle')).toEqual([]);
+  });
+
+  it('10. missing cascade receipt checker alarms after the configured window', () => {
+    const paths = makePaths('oracle');
+    const expectedAt = '2026-07-18T12:00:00.000Z';
+
+    const r = checkCascadeReceipt(paths, {
+      org: ORG,
+      expectedAt,
+      windowMinutes: 30,
+      nowMs: Date.parse('2026-07-18T12:31:00.000Z'),
+      alarmAgentName: 'oracle',
+    });
+
+    expect(r.exitCode).toBe(1);
+    expect(r.alarmed).toBe(true);
+    const alarm = readEvents(paths, 'oracle').find((e) => e.event === 'cascade_receipt_missing');
+    expect(alarm).toBeTruthy();
+    expect(alarm?.category).toBe('error');
+    expect(alarm?.metadata).toMatchObject({
+      type: 'cascade_receipt_missing',
+      expected_at: expectedAt,
+      window_minutes: 30,
+    });
   });
 });

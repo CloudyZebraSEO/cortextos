@@ -61,6 +61,7 @@ function initializeSchema(db: Database.Database): void {
       created_at TEXT NOT NULL,
       updated_at TEXT,
       completed_at TEXT,
+      last_surfaced_at TEXT,
       notes TEXT,
       source_file TEXT
     );
@@ -174,6 +175,15 @@ function initializeSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_messages_org ON messages(org);
     CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
   `);
+
+  ensureColumn(db, 'tasks', 'last_surfaced_at', 'TEXT');
+}
+
+function ensureColumn(db: Database.Database, table: string, column: string, definition: string): void {
+  const columns = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+  if (!columns.some((row) => row.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }
 
 // globalThis singleton survives Next.js hot reload

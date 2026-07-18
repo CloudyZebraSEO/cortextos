@@ -69,6 +69,7 @@ export interface Task {
   created_at: string;
   updated_at?: string;
   completed_at?: string;
+  last_surfaced_at?: string;
   notes?: string;
   source_file?: string;
   outputs?: TaskOutput[];
