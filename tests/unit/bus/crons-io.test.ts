@@ -294,8 +294,10 @@ describe('writeCrons + readCrons roundtrip', () => {
     try {
       writeCrons('boris', []);
     } catch {
-      // The companion test pins the thrown error. This assertion independently
-      // proves that the real writer did not alter even one registry byte.
+      // This test would accept any thrown error, including the wrong one. It is
+      // sound only as a pair with the companion test above, which pins the exact
+      // guard error; do not separate or weaken that test. This assertion then
+      // independently proves the real writer did not alter even one registry byte.
     }
 
     const after = readFileSync(cronsPath);
