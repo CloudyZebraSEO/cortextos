@@ -18,7 +18,12 @@ import { createReminder, listReminders, ackReminder, pruneReminders } from '../b
 import { updateCronFire, parseDurationMs, readCronState } from '../bus/cron-state.js';
 import { addCron, removeCron, readCrons, updateCron as updateCronDef, getCronByName, getExecutionLog } from '../bus/crons.js';
 import { nextFireFromCron } from '../daemon/cron-scheduler.js';
-import { queryKnowledgeBase, ingestKnowledgeBase, ensureKBDirs } from '../bus/knowledge-base.js';
+import {
+  KBQueryError,
+  queryKnowledgeBase,
+  ingestKnowledgeBase,
+  ensureKBDirs,
+} from '../bus/knowledge-base.js';
 import { checkUsageApi, refreshOAuthToken, rotateOAuth, loadAccounts, ALERT_5H, ALERT_7D } from '../bus/oauth.js';
 import { resolvePaths } from '../utils/paths.js';
 import { resolveEnv } from '../utils/env.js';
@@ -1180,19 +1185,36 @@ busCommand
       process.exit(1);
     }
 
-    const result = queryKnowledgeBase(
-      resolvePaths(env.agentName, env.instanceId, org),
-      question,
-      {
-        org,
-        agent: opts.agent || env.agentName,
-        scope: (opts.scope as 'shared' | 'private' | 'all') || 'all',
-        topK: parseInt(opts.topK || '5', 10),
-        threshold: parseFloat(opts.threshold || '0.5'),
-        frameworkRoot: env.frameworkRoot || process.cwd(),
-        instanceId: env.instanceId,
-      },
-    );
+    let result: ReturnType<typeof queryKnowledgeBase>;
+    try {
+      result = queryKnowledgeBase(
+        resolvePaths(env.agentName, env.instanceId, org),
+        question,
+        {
+          org,
+          agent: opts.agent || env.agentName,
+          scope: (opts.scope as 'shared' | 'private' | 'all') || 'all',
+          topK: parseInt(opts.topK || '5', 10),
+          threshold: parseFloat(opts.threshold || '0.5'),
+          frameworkRoot: env.frameworkRoot || process.cwd(),
+          instanceId: env.instanceId,
+        },
+      );
+    } catch (error) {
+      const kbError = error instanceof KBQueryError ? error : null;
+      const failure = {
+        code: kbError?.code || 'KB_QUERY_FAILED',
+        message: error instanceof Error ? error.message : String(error),
+        ...(kbError ? { collection: kbError.collection } : {}),
+      };
+      if (opts.json) {
+        console.error(JSON.stringify({ error: failure }, null, 2));
+      } else {
+        console.error(`[kb] ${failure.code}: ${failure.message}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
 
     if (opts.json) {
       console.log(JSON.stringify(result, null, 2));

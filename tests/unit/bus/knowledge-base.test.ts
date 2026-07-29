@@ -37,7 +37,7 @@ vi.mock('../../../src/utils/org.js', () => ({
   normalizeOrgName: (_root: string, org: string) => org,
 }));
 
-const { queryKnowledgeBase, ingestKnowledgeBase } = await import('../../../src/bus/knowledge-base.js');
+const { KBQueryError, queryKnowledgeBase, ingestKnowledgeBase } = await import('../../../src/bus/knowledge-base.js');
 
 // Minimal BusPaths stub — knowledge-base.ts doesn't actually USE the paths
 // object at call time, just the options/env it constructs.
@@ -65,6 +65,7 @@ let warnLog: string[] = [];
 let originalWarn: typeof console.warn;
 let logLog: string[] = [];
 let originalLog: typeof console.log;
+let originalQueryTimeout: string | undefined;
 
 beforeEach(() => {
   fsMocks.existsSync.mockReset();
@@ -76,6 +77,8 @@ beforeEach(() => {
   logLog = [];
   originalWarn = console.warn;
   originalLog = console.log;
+  originalQueryTimeout = process.env.KB_QUERY_TIMEOUT_MS;
+  delete process.env.KB_QUERY_TIMEOUT_MS;
   console.warn = (...args: unknown[]) => {
     warnLog.push(args.map((a) => String(a)).join(' '));
   };
@@ -87,6 +90,11 @@ beforeEach(() => {
 afterEach(() => {
   console.warn = originalWarn;
   console.log = originalLog;
+  if (originalQueryTimeout === undefined) {
+    delete process.env.KB_QUERY_TIMEOUT_MS;
+  } else {
+    process.env.KB_QUERY_TIMEOUT_MS = originalQueryTimeout;
+  }
 });
 
 /**
@@ -110,6 +118,15 @@ function mockMissingKbConfig(): void {
  */
 function mockConfiguredKb(): void {
   fsMocks.existsSync.mockImplementation(() => true);
+}
+
+function captureThrown(run: () => unknown): unknown {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('Expected operation to throw');
 }
 
 describe('ingestKnowledgeBase — graceful missing-config', () => {
@@ -175,11 +192,148 @@ describe('queryKnowledgeBase — graceful missing-config', () => {
 
     const result = queryKnowledgeBase(dummyPaths, 'test query', baseOptions);
 
-    expect(execFileSyncMock).toHaveBeenCalled();
+    expect(execFileSyncMock).toHaveBeenCalledTimes(2);
+    for (const call of execFileSyncMock.mock.calls) {
+      const [, , execOptions] = call as [string, string[], { timeout: number }];
+      expect(execOptions.timeout).toBe(300_000);
+    }
     expect(result.total).toBeGreaterThan(0);
     expect(result.results[0].content).toBe('hit');
     // Happy path emits no [kb] warning.
     expect(warnLog.filter((m) => m.includes('[kb]'))).toHaveLength(0);
+  });
+
+  it('uses KB_QUERY_TIMEOUT_MS with a one-second floor', () => {
+    mockConfiguredKb();
+    process.env.KB_QUERY_TIMEOUT_MS = '1';
+    execFileSyncMock.mockReturnValue(JSON.stringify({ results: [] }));
+
+    queryKnowledgeBase(dummyPaths, 'test query', {
+      ...baseOptions,
+      scope: 'shared',
+    });
+
+    const [, , execOptions] = execFileSyncMock.mock.calls[0] as [string, string[], { timeout: number }];
+    expect(execOptions.timeout).toBe(1_000);
+  });
+
+  it('uses a valid KB_QUERY_TIMEOUT_MS override', () => {
+    mockConfiguredKb();
+    process.env.KB_QUERY_TIMEOUT_MS = '420000';
+    execFileSyncMock.mockReturnValue(JSON.stringify({ results: [] }));
+
+    queryKnowledgeBase(dummyPaths, 'test query', {
+      ...baseOptions,
+      scope: 'shared',
+    });
+
+    const [, , execOptions] = execFileSyncMock.mock.calls[0] as [string, string[], { timeout: number }];
+    expect(execOptions.timeout).toBe(420_000);
+  });
+
+  it('preserves the queried private collection on a legitimate empty result', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockReturnValue(JSON.stringify({ results: [] }));
+
+    const result = queryKnowledgeBase(dummyPaths, 'test query', {
+      ...baseOptions,
+      agent: 'codex',
+      scope: 'private',
+    });
+
+    expect(result).toEqual({
+      results: [],
+      total: 0,
+      query: 'test query',
+      collection: 'agent-codex',
+    });
+  });
+
+  it('timeout is a typed failure, not an empty result set', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockImplementation(() => {
+      throw Object.assign(new Error('spawnSync ETIMEDOUT'), {
+        code: 'ETIMEDOUT',
+        signal: 'SIGTERM',
+        status: null,
+        stdout: 'partial-output',
+        stderr: '',
+      });
+    });
+
+    const thrown = captureThrown(() =>
+      queryKnowledgeBase(dummyPaths, 'test query', {
+        ...baseOptions,
+        scope: 'shared',
+      }),
+    );
+
+    expect(thrown).toBeInstanceOf(KBQueryError);
+    expect(thrown).toMatchObject({
+      name: 'KBQueryError',
+      code: 'KB_QUERY_TIMEOUT',
+      collection: 'shared-TestOrg',
+    });
+    expect(String((thrown as Error).message)).toMatch(/timed out/i);
+  });
+
+  it('subprocess crash is a typed failure, not an empty result set', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockImplementation(() => {
+      throw Object.assign(new Error('child failed'), { status: 1 });
+    });
+
+    const thrown = captureThrown(() =>
+      queryKnowledgeBase(dummyPaths, 'test query', {
+        ...baseOptions,
+        scope: 'shared',
+      }),
+    );
+
+    expect(thrown).toBeInstanceOf(KBQueryError);
+    expect(thrown).toMatchObject({
+      name: 'KBQueryError',
+      code: 'KB_QUERY_SUBPROCESS_FAILED',
+      collection: 'shared-TestOrg',
+    });
+  });
+
+  it('empty child output is a typed failure, not an empty result set', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockReturnValue('');
+
+    const thrown = captureThrown(() =>
+      queryKnowledgeBase(dummyPaths, 'test query', {
+        ...baseOptions,
+        scope: 'shared',
+      }),
+    );
+
+    expect(thrown).toBeInstanceOf(KBQueryError);
+    expect(thrown).toMatchObject({
+      name: 'KBQueryError',
+      code: 'KB_QUERY_INVALID_OUTPUT',
+      collection: 'shared-TestOrg',
+    });
+  });
+
+  it('invalid JSON is a typed failure, not an empty result set', () => {
+    mockConfiguredKb();
+    execFileSyncMock.mockReturnValue('not-json');
+
+    const thrown = captureThrown(() =>
+      queryKnowledgeBase(dummyPaths, 'test query', {
+        ...baseOptions,
+        scope: 'shared',
+      }),
+    );
+
+    expect(thrown).toBeInstanceOf(KBQueryError);
+    expect(thrown).toMatchObject({
+      name: 'KBQueryError',
+      code: 'KB_QUERY_INVALID_OUTPUT',
+      collection: 'shared-TestOrg',
+    });
   });
 });
 

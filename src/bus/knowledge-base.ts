@@ -111,6 +111,41 @@ export interface KBQueryResponse {
   collection: string;
 }
 
+export type KBQueryErrorCode =
+  | 'KB_QUERY_TIMEOUT'
+  | 'KB_QUERY_SUBPROCESS_FAILED'
+  | 'KB_QUERY_INVALID_OUTPUT';
+
+/**
+ * A query failure means the KB result is unknown, not empty.
+ *
+ * Keep this distinct from a successful KBQueryResponse with zero results so
+ * CLI callers can return a non-zero status instead of confidently reporting
+ * "No results found" when the Python child timed out, crashed, or emitted
+ * output that could not be parsed.
+ */
+export class KBQueryError extends Error {
+  constructor(
+    public readonly code: KBQueryErrorCode,
+    public readonly collection: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'KBQueryError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+function isExecTimeout(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  // Observed on Node 24/Windows with a real timed-out child: code=ETIMEDOUT,
+  // signal=SIGTERM, status=null, partial stdout preserved, and `killed` is
+  // undefined. Bind to the transport's actual discriminator; do not make a
+  // mock-only `error.killed === true` assumption.
+  const candidate = error as { code?: unknown };
+  return candidate.code === 'ETIMEDOUT';
+}
+
 /**
  * Query the knowledge base.
  * Returns parsed JSON results when --json is used internally.
@@ -155,6 +190,21 @@ export function queryKnowledgeBase(
   const pythonPath = getVenvPython(frameworkRoot);
   const mmragPath = join(frameworkRoot, 'knowledge-base', 'scripts', 'mmrag.py');
 
+  // Query embedding/model startup measured 25–35s warm and over 120s cold,
+  // so the original 30s cap killed healthy queries. Mirror the ingest timeout
+  // contract: a minutes-scale finite default, an env override, and a floor
+  // that prevents an accidental zero/tiny value from disabling reads.
+  // Each collection queried by --scope all receives its own timeout budget.
+  const KB_QUERY_TIMEOUT_FLOOR_MS = 1_000;
+  const KB_QUERY_TIMEOUT_DEFAULT_MS = 300_000;
+  const requestedTimeout = Number(process.env.KB_QUERY_TIMEOUT_MS);
+  const queryTimeoutMs = Math.max(
+    KB_QUERY_TIMEOUT_FLOOR_MS,
+    Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? requestedTimeout
+      : KB_QUERY_TIMEOUT_DEFAULT_MS,
+  );
+
   // Determine which collections to query based on scope
   const collections: string[] = [];
   switch (scope) {
@@ -170,7 +220,7 @@ export function queryKnowledgeBase(
       break;
   }
 
-  const runQuery = (col: string): string | null => {
+  const runQuery = (col: string): string => {
     try {
       return execFileSync(pythonPath, [
         mmragPath, 'query', question,
@@ -180,21 +230,44 @@ export function queryKnowledgeBase(
         '--json',
       ], {
         encoding: 'utf-8',
-        timeout: 30000,
+        timeout: queryTimeoutMs,
         env,
         windowsHide: true,
       });
-    } catch {
-      return null;
+    } catch (error) {
+      if (isExecTimeout(error)) {
+        throw new KBQueryError(
+          'KB_QUERY_TIMEOUT',
+          col,
+          `Knowledge base query timed out after ${queryTimeoutMs}ms for collection ${col}.`,
+        );
+      }
+      throw new KBQueryError(
+        'KB_QUERY_SUBPROCESS_FAILED',
+        col,
+        `Knowledge base query subprocess failed for collection ${col}.`,
+      );
     }
   };
 
-  const parseOutput = (output: string | null): KBQueryResult[] => {
-    if (!output) return [];
+  const parseOutput = (output: string, col: string): KBQueryResult[] => {
+    if (!output.trim()) {
+      throw new KBQueryError(
+        'KB_QUERY_INVALID_OUTPUT',
+        col,
+        `Knowledge base query returned empty output for collection ${col}.`,
+      );
+    }
     // mmrag.py --json outputs pretty-printed JSON; find and parse the JSON block
     const trimmed = output.trim();
     const jsonStart = trimmed.indexOf('{');
-    if (jsonStart === -1) return [];
+    if (jsonStart === -1) {
+      throw new KBQueryError(
+        'KB_QUERY_INVALID_OUTPUT',
+        col,
+        `Knowledge base query returned non-JSON output for collection ${col}.`,
+      );
+    }
     try {
       const raw = JSON.parse(trimmed.slice(jsonStart)) as {
         results?: Array<{ content?: string; result?: string; similarity?: number; source?: string; type?: string }>;
@@ -202,7 +275,10 @@ export function queryKnowledgeBase(
         query?: string;
         collection?: string;
       };
-      return (raw.results || []).map((r) => ({
+      if (!Array.isArray(raw.results)) {
+        throw new Error('results field missing');
+      }
+      return raw.results.map((r) => ({
         content: r.content || r.result || '',
         source_file: r.source || '',
         org,
@@ -211,32 +287,37 @@ export function queryKnowledgeBase(
         doc_type: r.type || 'markdown',
       }));
     } catch {
-      return [];
+      throw new KBQueryError(
+        'KB_QUERY_INVALID_OUTPUT',
+        col,
+        `Knowledge base query returned invalid JSON for collection ${col}.`,
+      );
     }
   };
 
-  try {
-    let allResults: KBQueryResult[] = [];
-    let lastCollection = `shared-${org}`;
-    for (const col of collections) {
-      const output = runQuery(col);
-      allResults = allResults.concat(parseOutput(output));
-      lastCollection = col;
-    }
-
-    if (allResults.length > 0) {
-      return {
-        results: allResults,
-        total: allResults.length,
-        query: question,
-        collection: collections.length === 1 ? lastCollection : `shared-${org}`,
-      };
-    }
-  } catch {
-    // Failed — return empty
+  let allResults: KBQueryResult[] = [];
+  let lastCollection = `shared-${org}`;
+  for (const col of collections) {
+    const output = runQuery(col);
+    allResults = allResults.concat(parseOutput(output, col));
+    lastCollection = col;
   }
 
-  return { results: [], total: 0, query: question, collection: `shared-${org}` };
+  if (allResults.length > 0) {
+    return {
+      results: allResults,
+      total: allResults.length,
+      query: question,
+      collection: collections.length === 1 ? lastCollection : `shared-${org}`,
+    };
+  }
+
+  return {
+    results: [],
+    total: 0,
+    query: question,
+    collection: collections.length === 1 ? lastCollection : `shared-${org}`,
+  };
 }
 
 /**
