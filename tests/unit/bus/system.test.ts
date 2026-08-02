@@ -23,6 +23,9 @@ function makePaths(testDir: string, agent: string = 'test-agent'): BusPaths {
 }
 
 function expectActionableGitRemedy(remedy: string | undefined): void {
+  // Scope limit: this proves only that guidance is non-empty and command-shaped.
+  // Three distinct but semantically wrong Git commands can still pass; each command's
+  // fitness for its specific failure mode remains a reviewer responsibility.
   expect(remedy).toEqual(expect.any(String));
   expect(remedy!.trim().length).toBeGreaterThan(0);
   expect(remedy).toMatch(/`git (?:commit|restore|status)\b[^`]*`/);
