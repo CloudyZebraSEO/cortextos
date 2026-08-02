@@ -127,6 +127,7 @@ export class FastChecker {
   private ctxHandoffFiredAt: number = 0;    // fires once per session (0 = not yet)
   private ctxHandoffDeadlineAt: number = 0; // timestamp after which force-restart fires
   private ctxLastSessionId: string | null = null; // detects new session → clears stale deadline
+  private ctxLastSessionStartMs: number | null = null; // detects real process/session restart even when session_id is a stable thread id
   private ctxBlockedSessionId: string | null = null; // session torn down by force-restart → reject its (possibly late-flushed) values until a different session appears
   private ctxCircuitRestarts: number[] = []; // timestamps of recent context-triggered restarts
   private ctxCircuitBrokenAt: number | null = null; // when circuit tripped (null = healthy)
@@ -1348,6 +1349,16 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
    */
   private async checkContextStatus(): Promise<void> {
     const now = Date.now();
+    const currentSessionStartMs = this.agent.getSessionStartTime();
+    if (currentSessionStartMs !== this.ctxLastSessionStartMs) {
+      if (this.ctxLastSessionStartMs !== null) {
+        this.ctxHandoffFiredAt = 0;
+        this.ctxHandoffDeadlineAt = 0;
+        this.ctxWarningFiredAt = 0;
+        this.log('Agent session start changed — per-session ctx state reset');
+      }
+      this.ctxLastSessionStartMs = currentSessionStartMs;
+    }
 
     // Circuit breaker: check if we should pause auto-restarts
     if (this.ctxCircuitBrokenAt !== null) {
@@ -1370,7 +1381,7 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
       writeContextStatusFromTranscript({
         launchDir: this.agent.getConfig().working_directory || this.agent.getAgentDir(),
         stateDir: this.paths.stateDir,
-        sessionStartMs: this.agent.getSessionStartTime(),
+        sessionStartMs: currentSessionStartMs,
         blockedSessionId: this.ctxBlockedSessionId,
         log: (m) => this.log(m),
       });
@@ -1392,8 +1403,7 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
       // and a force-restart's late-flushed value could carry an old high %). Ignore it
       // until the new session's statusLine (or the daemon writer) refreshes it — this
       // prevents a stale high % re-firing the handoff on a brand-new session.
-      const sessionStartMs = this.agent.getSessionStartTime();
-      if (sessionStartMs !== null && writtenAt < sessionStartMs) return;
+      if (currentSessionStartMs !== null && writtenAt < currentSessionStartMs) return;
       const age = now - writtenAt;
       if (age > 10 * 60_000) return; // stale file — skip
 
@@ -1442,6 +1452,12 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
 
     // Tier 3: deadline exceeded — force restart if agent ignored handoff prompt
     if (this.ctxHandoffDeadlineAt > 0 && now > this.ctxHandoffDeadlineAt) {
+      if (effectivePct < handoff) {
+        this.log(`Stale handoff deadline ignored at ${Math.round(effectivePct)}% (< ${handoff}%)`);
+        this.ctxHandoffDeadlineAt = 0;
+        this.ctxHandoffFiredAt = 0;
+        return;
+      }
       this.log(`Handoff deadline exceeded (${Math.round(effectivePct)}%) — force restarting`);
       this.ctxHandoffDeadlineAt = 0;
       this.forceContextRestart(`ctx ${Math.round(effectivePct)}% — handoff not completed within 5min`);

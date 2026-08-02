@@ -16,8 +16,10 @@ function createMockAgent(name = 'test-agent') {
     getConfig: vi.fn().mockReturnValue({}),
     getAgentDir: vi.fn().mockReturnValue(join(tmpdir(), 'mock-agent-dir')),
     getSessionStartTime: vi.fn().mockReturnValue(Date.now() - 60_000),
+    getOutputBuffer: vi.fn().mockReturnValue({ getRecent: vi.fn().mockReturnValue('') }),
     injectMessageDetailed: vi.fn().mockReturnValue({ ok: true }),
     injectMessage: vi.fn().mockReturnValue(true),
+    sessionRefresh: vi.fn().mockResolvedValue(undefined),
     write: vi.fn(),
   } as any;
 }
@@ -240,6 +242,87 @@ describe('FastChecker', () => {
 
       expect(activityApi.answerCallbackQuery).toHaveBeenCalledWith('cb-123', 'Unknown button');
       expect(activityApi.editMessageText).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('context watchdog session-boundary handling', () => {
+    function writeContextStatus(
+      pct: number,
+      sessionId: string,
+      writtenAt = Date.now(),
+      exceeds = false,
+    ): void {
+      writeFileSync(
+        join(paths.stateDir, 'context_status.json'),
+        JSON.stringify({
+          used_percentage: pct,
+          exceeds_200k_tokens: exceeds,
+          session_id: sessionId,
+          written_at: new Date(writtenAt).toISOString(),
+        }),
+        'utf-8',
+      );
+    }
+
+    it('resets stale handoff deadline when AgentProcess session start changes even if codex thread session_id is stable', async () => {
+      const now = Date.now();
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+      try {
+        const agent = createMockAgent('codex') as any;
+        agent.getConfig.mockReturnValue({
+          runtime: 'codex-app-server',
+          ctx_warning_threshold: 70,
+          ctx_handoff_threshold: 80,
+        });
+        agent.getSessionStartTime.mockReturnValue(now - 60_000);
+        const checker = new FastChecker(agent, paths, '/tmp/framework');
+
+        writeContextStatus(82, 'stable-thread-id', now);
+        await (checker as any).checkContextStatus();
+        expect(agent.injectMessage).toHaveBeenCalledWith(expect.stringContaining('[CONTEXT HANDOFF REQUIRED]'));
+
+        // Stay inside the original five-minute handoff deadline so this test
+        // can only pass via the session-start boundary reset, not the separate
+        // expired-deadline revalidation safeguard below.
+        const newSessionStart = now + 60_000;
+        agent.getSessionStartTime.mockReturnValue(newSessionStart);
+        vi.setSystemTime(now + 2 * 60_000);
+        writeContextStatus(28, 'stable-thread-id', now + 2 * 60_000);
+        await (checker as any).checkContextStatus();
+
+        expect(agent.sessionRefresh).not.toHaveBeenCalled();
+        expect((checker as any).ctxHandoffDeadlineAt).toBe(0);
+        expect((checker as any).ctxHandoffFiredAt).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('clears an expired handoff deadline instead of force-restarting when current context is below handoff threshold', async () => {
+      const now = Date.now();
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+      try {
+        const agent = createMockAgent('codex') as any;
+        agent.getConfig.mockReturnValue({
+          runtime: 'codex-app-server',
+          ctx_warning_threshold: 70,
+          ctx_handoff_threshold: 80,
+        });
+        const checker = new FastChecker(agent, paths, '/tmp/framework');
+        (checker as any).ctxHandoffFiredAt = now - 6 * 60_000;
+        (checker as any).ctxHandoffDeadlineAt = now - 1;
+
+        writeContextStatus(28, 'stable-thread-id', now);
+        await (checker as any).checkContextStatus();
+
+        expect(agent.sessionRefresh).not.toHaveBeenCalled();
+        expect((checker as any).ctxHandoffDeadlineAt).toBe(0);
+        expect((checker as any).ctxHandoffFiredAt).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
