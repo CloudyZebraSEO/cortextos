@@ -20,6 +20,7 @@ export interface AutoCommitReport {
   staged: string[];
   blocked: string[];
   preexisting_staged?: string[];
+  remedy?: string;
   diff_stat?: string;
 }
 
@@ -197,7 +198,12 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
     );
     preexistingStaged = stagedOutput.split('\0').filter(Boolean);
   } catch {
-    return { status: 'index_inspection_failed', staged: [], blocked: [] };
+    return {
+      status: 'index_inspection_failed',
+      staged: [],
+      blocked: [],
+      remedy: 'Auto-commit could not inspect the Git index. Resolve the Git error and retry; no files were staged.',
+    };
   }
 
   if (preexistingStaged.length > 0) {
@@ -211,6 +217,9 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
       staged: [],
       blocked: guarded,
       preexisting_staged: preexistingStaged,
+      remedy: guarded.length > 0
+        ? 'A policy-guarded path is already staged. Review that deliberate staging decision; commit it through the reviewed merge process or unstage it yourself before retrying auto-commit.'
+        : 'The Git index already contains staged work. Commit or unstage that work before retrying auto-commit.',
     };
   }
 
@@ -219,7 +228,12 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
   try {
     porcelainOutput = execSync('git status --porcelain', { cwd: projectDir, encoding: 'utf-8', windowsHide: true });
   } catch {
-    return { status: 'index_inspection_failed', staged: [], blocked: [] };
+    return {
+      status: 'index_inspection_failed',
+      staged: [],
+      blocked: [],
+      remedy: 'Auto-commit could not inspect the Git index. Resolve the Git error and retry; no files were staged.',
+    };
   }
 
   if (!porcelainOutput.trim()) {

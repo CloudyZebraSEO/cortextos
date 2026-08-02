@@ -260,6 +260,9 @@ describe('Bus System', () => {
       expect(report.status).toBe('guarded_index_conflict');
       expect(report.preexisting_staged).toEqual(['src/guarded.ts']);
       expect(report.blocked).toEqual(['src/guarded.ts:excluded_directory']);
+      expect(report.remedy).toBe(
+        'A policy-guarded path is already staged. Review that deliberate staging decision; commit it through the reviewed merge process or unstage it yourself before retrying auto-commit.',
+      );
       expect(report.staged).toEqual([]);
       expect(after).toBe(before);
       expect(after.trim()).toBe('src/guarded.ts');
@@ -308,6 +311,7 @@ describe('Bus System', () => {
       expect(JSON.parse(reportLine!)).toMatchObject({
         status: 'guarded_index_conflict',
         preexisting_staged: ['src/guarded.ts'],
+        remedy: 'A policy-guarded path is already staged. Review that deliberate staging decision; commit it through the reviewed merge process or unstage it yourself before retrying auto-commit.',
       });
       expect(after).toBe(before);
       expect(after.trim()).toBe('src/guarded.ts');
@@ -331,6 +335,9 @@ describe('Bus System', () => {
       expect(report.status).toBe('inherited_index_conflict');
       expect(report.preexisting_staged).toEqual(['human-notes.md']);
       expect(report.blocked).toEqual([]);
+      expect(report.remedy).toBe(
+        'The Git index already contains staged work. Commit or unstage that work before retrying auto-commit.',
+      );
       expect(report.staged).toEqual([]);
       expect(after).toBe(before);
       expect(after.trim()).toBe('human-notes.md');
