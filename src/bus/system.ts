@@ -9,9 +9,17 @@ import type { BusPaths } from '../types/index.js';
 // --- Types ---
 
 export interface AutoCommitReport {
-  status: 'staged' | 'clean' | 'nothing_to_stage' | 'dry_run';
+  status:
+    | 'staged'
+    | 'clean'
+    | 'nothing_to_stage'
+    | 'dry_run'
+    | 'guarded_index_conflict'
+    | 'inherited_index_conflict'
+    | 'index_inspection_failed';
   staged: string[];
   blocked: string[];
+  preexisting_staged?: string[];
   diff_stat?: string;
 }
 
@@ -70,6 +78,44 @@ const SCRIPT_EXTENSIONS = new Set(['.sh', '.py', '.js']);
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 
+const EMPTY_GIT_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+function autoCommitBlockReason(projectDir: string, file: string): string | null {
+  if (file.endsWith('.env') || file.includes('/.env')) return 'contains_credentials';
+  if (file === '.cortextos-env' || file.endsWith('/.cortextos-env')) return 'runtime_env';
+
+  const ext = extname(file);
+  if (BINARY_TEMP_EXTENSIONS.has(ext)) return 'binary_or_temp';
+  if (EXCLUDED_DIR_PREFIXES.some(prefix => file.startsWith(prefix))) return 'excluded_directory';
+  if (EXCLUDED_TRACKED_FILES.has(file) || TRACKED_CONFIG_RE.test(file)) {
+    return 'tracked_code_review_required';
+  }
+
+  const fullPath = join(projectDir, file);
+  if (existsSync(fullPath)) {
+    try {
+      const stat = statSync(fullPath);
+      if (stat.isFile() && stat.size > MAX_FILE_SIZE) return 'over_10MB';
+    } catch {
+      // Keep evaluating other rules when a path cannot be statted.
+    }
+  }
+
+  if (existsSync(fullPath) && !SCRIPT_EXTENSIONS.has(ext)) {
+    try {
+      const stat = statSync(fullPath);
+      if (stat.isFile() && stat.size < MAX_FILE_SIZE) {
+        const content = readFileSync(fullPath, 'utf-8');
+        if (CREDENTIAL_PATTERNS.test(content)) return 'credential_pattern_detected';
+      }
+    } catch {
+      // Binary files may throw on utf-8 read; leave them to the extension rule.
+    }
+  }
+
+  return null;
+}
+
 // --- Functions ---
 
 /**
@@ -126,12 +172,54 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
     return { status: 'clean', staged: [], blocked: [] };
   }
 
+  // Never inherit another actor's index. The caller may be a human or another
+  // agent with intentional staged work; auto-commit must neither sweep it into
+  // its own snapshot nor destroy that staging intent. Use the empty-tree base
+  // for an unborn repository so the inspection does not depend on HEAD.
+  let preexistingStaged: string[];
+  try {
+    let diffBase = EMPTY_GIT_TREE;
+    try {
+      execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+        cwd: projectDir,
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+      diffBase = 'HEAD';
+    } catch {
+      // Unborn HEAD: compare the index to Git's canonical empty tree.
+    }
+
+    const stagedOutput = execFileSync(
+      'git',
+      ['diff', '--cached', '--name-only', '-z', diffBase, '--'],
+      { cwd: projectDir, encoding: 'utf-8', windowsHide: true },
+    );
+    preexistingStaged = stagedOutput.split('\0').filter(Boolean);
+  } catch {
+    return { status: 'index_inspection_failed', staged: [], blocked: [] };
+  }
+
+  if (preexistingStaged.length > 0) {
+    const guarded = preexistingStaged
+      .map(file => ({ file, reason: autoCommitBlockReason(projectDir, file) }))
+      .filter((entry): entry is { file: string; reason: string } => entry.reason !== null)
+      .map(entry => `${entry.file}:${entry.reason}`);
+
+    return {
+      status: guarded.length > 0 ? 'guarded_index_conflict' : 'inherited_index_conflict',
+      staged: [],
+      blocked: guarded,
+      preexisting_staged: preexistingStaged,
+    };
+  }
+
   // Get changed files
   let porcelainOutput: string;
   try {
     porcelainOutput = execSync('git status --porcelain', { cwd: projectDir, encoding: 'utf-8', windowsHide: true });
   } catch {
-    return { status: 'clean', staged: [], blocked: [] };
+    return { status: 'index_inspection_failed', staged: [], blocked: [] };
   }
 
   if (!porcelainOutput.trim()) {
@@ -145,98 +233,17 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
 
   const staged: string[] = [];
   const blocked: string[] = [];
-  const blockedPaths = new Set<string>();
-  const block = (file: string, reason: string): void => {
-    blocked.push(`${file}:${reason}`);
-    blockedPaths.add(file);
-  };
 
   for (const file of changedFiles) {
     if (!file) continue;
 
-    // Block .env files
-    if (file.endsWith('.env') || file.includes('/.env')) {
-      block(file, 'contains_credentials');
+    const blockReason = autoCommitBlockReason(projectDir, file);
+    if (blockReason !== null) {
+      blocked.push(`${file}:${blockReason}`);
       continue;
-    }
-
-    // Block .cortextos-env
-    if (file === '.cortextos-env' || file.endsWith('/.cortextos-env')) {
-      block(file, 'runtime_env');
-      continue;
-    }
-
-    // Block binary/temp extensions
-    const ext = extname(file);
-    if (BINARY_TEMP_EXTENSIONS.has(ext)) {
-      block(file, 'binary_or_temp');
-      continue;
-    }
-
-    // Block excluded directories
-    if (EXCLUDED_DIR_PREFIXES.some(prefix => file.startsWith(prefix))) {
-      block(file, 'excluded_directory');
-      continue;
-    }
-
-    // Block tracked code/build/config files — reviewed-merge-only, never an
-    // unattended daily auto-commit. Prevents the snapshot cron from sweeping
-    // WIP code onto main (root cause of the c9ee2cc incident, 2026-05-27).
-    if (EXCLUDED_TRACKED_FILES.has(file) || TRACKED_CONFIG_RE.test(file)) {
-      block(file, 'tracked_code_review_required');
-      continue;
-    }
-
-    const fullPath = join(projectDir, file);
-
-    // Block files over 10MB
-    if (existsSync(fullPath)) {
-      try {
-        const stat = statSync(fullPath);
-        if (stat.isFile() && stat.size > MAX_FILE_SIZE) {
-          block(file, 'over_10MB');
-          continue;
-        }
-      } catch {
-        // If can't stat, still try to stage
-      }
-    }
-
-    // Check credential patterns in non-script file content
-    if (existsSync(fullPath) && !SCRIPT_EXTENSIONS.has(ext)) {
-      try {
-        const stat = statSync(fullPath);
-        if (stat.isFile() && stat.size < MAX_FILE_SIZE) {
-          const content = readFileSync(fullPath, 'utf-8');
-          if (CREDENTIAL_PATTERNS.test(content)) {
-            block(file, 'credential_pattern_detected');
-            continue;
-          }
-        }
-      } catch {
-        // Binary files may throw on utf-8 read - skip credential check
-      }
     }
 
     staged.push(file);
-  }
-
-  // The index may already contain guarded files from an interrupted or manual
-  // staging pass. Merely declining to add them is not enough: a later commit
-  // would still sweep them in. Preserve the working-tree changes but remove
-  // every blocked path from the index on the real (non-dry-run) path.
-  if (!dryRun) {
-    for (const file of blockedPaths) {
-      try {
-        execFileSync('git', ['reset', 'HEAD', '--', file], {
-          cwd: projectDir,
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-      } catch {
-        // Untracked blocked files are not in the index; nothing to remove.
-      }
-    }
   }
 
   if (staged.length === 0) {

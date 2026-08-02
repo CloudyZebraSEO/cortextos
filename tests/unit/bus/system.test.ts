@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } 
 import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { execSync } from 'child_process';
+import { execFileSync, execSync, spawnSync } from 'child_process';
+import { createRequire } from 'module';
 import { selfRestart, hardRestart, autoCommit, checkGoalStaleness, postActivity } from '../../../src/bus/system';
 import type { BusPaths } from '../../../src/types';
 
@@ -186,9 +187,7 @@ describe('Bus System', () => {
       expect(report.blocked.length).toBeGreaterThan(0);
     });
 
-    it('blocks tracked code/build/config from auto-commit (reviewed-merge-only)', () => {
-      // Tracked source/build dirs + root configs must never be swept onto main
-      // by the daily snapshot — they reach main only via a reviewed branch merge.
+    it('blocks tracked code/build/config from a clean index (reviewed-merge-only)', () => {
       mkdirSync(join(gitDir, 'src'), { recursive: true });
       mkdirSync(join(gitDir, 'tests'), { recursive: true });
       mkdirSync(join(gitDir, 'dashboard', 'src'), { recursive: true });
@@ -204,13 +203,23 @@ describe('Bus System', () => {
       writeFileSync(join(gitDir, 'tsconfig.json'), '{}');
       writeFileSync(join(gitDir, 'vitest.config.ts'), 'export default {}');
       writeFileSync(join(gitDir, 'ecosystem.config.cjs'), 'module.exports = {}');
-      // A non-code file at the repo root must still stage normally.
       writeFileSync(join(gitDir, 'NOTES.md'), 'plain notes');
 
-      // Pre-stage everything to reproduce the dangerous case: auto-commit may
-      // inherit an existing index, so merely declining to `git add` guarded
-      // files is insufficient. The real path must remove them from the index.
-      execSync('git add -A', { cwd: gitDir, stdio: 'pipe' });
+      // Establish tracked files, then modify them with a clean index so this
+      // invocation owns every path it stages.
+      execFileSync('git', ['add', '-A'], { cwd: gitDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'guardrail baseline'], { cwd: gitDir, stdio: 'pipe' });
+      writeFileSync(join(gitDir, 'src', 'foo.ts'), 'export const x = 2;');
+      writeFileSync(join(gitDir, 'tests', 'foo.test.ts'), 'changed test');
+      writeFileSync(join(gitDir, 'dashboard', 'src', 'page.tsx'), 'changed jsx');
+      writeFileSync(join(gitDir, 'templates', 't.md'), 'changed tmpl');
+      writeFileSync(join(gitDir, 'community', 'c.md'), 'changed comm');
+      writeFileSync(join(gitDir, 'package.json'), '{"name":"changed"}');
+      writeFileSync(join(gitDir, 'package-lock.json'), '{"changed":true}');
+      writeFileSync(join(gitDir, 'tsconfig.json'), '{"changed":true}');
+      writeFileSync(join(gitDir, 'vitest.config.ts'), 'export default { changed: true }');
+      writeFileSync(join(gitDir, 'ecosystem.config.cjs'), 'module.exports = { changed: true }');
+      writeFileSync(join(gitDir, 'NOTES.md'), 'changed plain notes');
 
       const report = autoCommit(gitDir, false);
 
@@ -224,13 +233,130 @@ describe('Bus System', () => {
         expect(report.blocked).toContain(`${f}:tracked_code_review_required`);
         expect(report.staged).not.toContain(f);
       }
-      // Non-code root file is unaffected, and it is the ONLY file left staged.
       expect(report.staged).toContain('NOTES.md');
-      const actuallyStaged = execSync('git diff --cached --name-only', {
+      const actuallyStaged = execFileSync('git', ['diff', '--cached', '--name-only'], {
         cwd: gitDir,
         encoding: 'utf-8',
       }).trim().split(/\r?\n/).filter(Boolean);
       expect(actuallyStaged).toEqual(['NOTES.md']);
+    });
+
+    it('refuses a guarded inherited index without changing staging intent', () => {
+      mkdirSync(join(gitDir, 'src'), { recursive: true });
+      writeFileSync(join(gitDir, 'src', 'guarded.ts'), 'export const guarded = true;');
+      writeFileSync(join(gitDir, 'safe.txt'), 'safe but not staged yet');
+      execFileSync('git', ['add', '--', 'src/guarded.ts'], { cwd: gitDir, stdio: 'pipe' });
+
+      const before = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      });
+      const report = autoCommit(gitDir, false);
+      const after = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      });
+
+      expect(report.status).toBe('guarded_index_conflict');
+      expect(report.preexisting_staged).toEqual(['src/guarded.ts']);
+      expect(report.blocked).toEqual(['src/guarded.ts:excluded_directory']);
+      expect(report.staged).toEqual([]);
+      expect(after).toBe(before);
+      expect(after.trim()).toBe('src/guarded.ts');
+    });
+
+    it('returns a nonzero CLI exit for a guarded inherited index', () => {
+      mkdirSync(join(gitDir, 'src'), { recursive: true });
+      writeFileSync(join(gitDir, 'src', 'guarded.ts'), 'export const guarded = true;');
+      execFileSync('git', ['add', '--', 'src/guarded.ts'], { cwd: gitDir, stdio: 'pipe' });
+
+      const before = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      });
+      const require = createRequire(import.meta.url);
+      const tsxCli = require.resolve('tsx/cli');
+      const cliEntry = join(process.cwd(), 'src', 'cli', 'index.ts');
+      const agentDir = join(gitDir, 'agents', 'test-agent');
+      const result = spawnSync(process.execPath, [tsxCli, cliEntry, 'bus', 'auto-commit'], {
+        cwd: gitDir,
+        env: {
+          ...process.env,
+          CTX_ROOT: join(gitDir, '.ctx'),
+          CTX_FRAMEWORK_ROOT: gitDir,
+          CTX_PROJECT_ROOT: gitDir,
+          CTX_AGENT_DIR: agentDir,
+          CTX_AGENT_NAME: 'test-agent',
+          CTX_ORG: '',
+          CTX_INSTANCE_ID: 'test',
+        },
+        encoding: 'utf-8',
+        windowsHide: true,
+      });
+      const after = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      });
+      const reportLine = result.stdout
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .find(line => line.startsWith('{') && line.endsWith('}'));
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(reportLine).toBeDefined();
+      expect(JSON.parse(reportLine!)).toMatchObject({
+        status: 'guarded_index_conflict',
+        preexisting_staged: ['src/guarded.ts'],
+      });
+      expect(after).toBe(before);
+      expect(after.trim()).toBe('src/guarded.ts');
+    });
+
+    it('refuses an unguarded inherited index without staging additional files', () => {
+      writeFileSync(join(gitDir, 'human-notes.md'), 'deliberately staged');
+      execFileSync('git', ['add', '--', 'human-notes.md'], { cwd: gitDir, stdio: 'pipe' });
+      writeFileSync(join(gitDir, 'later-safe.txt'), 'must remain unstaged');
+
+      const before = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      });
+      const report = autoCommit(gitDir, false);
+      const after = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: gitDir,
+        encoding: 'utf-8',
+      });
+
+      expect(report.status).toBe('inherited_index_conflict');
+      expect(report.preexisting_staged).toEqual(['human-notes.md']);
+      expect(report.blocked).toEqual([]);
+      expect(report.staged).toEqual([]);
+      expect(after).toBe(before);
+      expect(after.trim()).toBe('human-notes.md');
+    });
+
+    it('detects a guarded inherited index on a real unborn repository', () => {
+      const unbornDir = mkdtempSync(join(tmpdir(), 'cortextos-autocommit-unborn-'));
+      try {
+        execFileSync('git', ['init'], { cwd: unbornDir, stdio: 'pipe' });
+        mkdirSync(join(unbornDir, 'src'), { recursive: true });
+        writeFileSync(join(unbornDir, 'src', 'first.ts'), 'export const first = true;');
+        execFileSync('git', ['add', '--', 'src/first.ts'], { cwd: unbornDir, stdio: 'pipe' });
+
+        const report = autoCommit(unbornDir, false);
+        const cached = execFileSync('git', ['ls-files', '--cached'], {
+          cwd: unbornDir,
+          encoding: 'utf-8',
+        });
+
+        expect(report.status).toBe('guarded_index_conflict');
+        expect(report.preexisting_staged).toEqual(['src/first.ts']);
+        expect(report.blocked).toEqual(['src/first.ts:excluded_directory']);
+        expect(cached.trim()).toBe('src/first.ts');
+      } finally {
+        rmSync(unbornDir, { recursive: true, force: true });
+      }
     });
   });
 

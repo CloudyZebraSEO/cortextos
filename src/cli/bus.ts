@@ -698,6 +698,13 @@ busCommand
     const projectDir = env.projectRoot || env.frameworkRoot || process.cwd();
     const report = autoCommit(projectDir, opts.dryRun ?? false);
     console.log(JSON.stringify(report));
+    if (
+      report.status === 'guarded_index_conflict'
+      || report.status === 'inherited_index_conflict'
+      || report.status === 'index_inspection_failed'
+    ) {
+      process.exitCode = 1;
+    }
   });
 
 busCommand
