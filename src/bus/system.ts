@@ -202,7 +202,7 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
       status: 'index_inspection_failed',
       staged: [],
       blocked: [],
-      remedy: 'Auto-commit could not inspect the Git index. Resolve the Git error and retry; no files were staged.',
+      remedy: 'Auto-commit could not inspect the Git index. Run `git status` to inspect the failure, resolve it, then retry; no files were staged.',
     };
   }
 
@@ -218,8 +218,8 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
       blocked: guarded,
       preexisting_staged: preexistingStaged,
       remedy: guarded.length > 0
-        ? 'A policy-guarded path is already staged. Review that deliberate staging decision; commit it through the reviewed merge process or unstage it yourself before retrying auto-commit.'
-        : 'The Git index already contains staged work. Commit or unstage that work before retrying auto-commit.',
+        ? 'A policy-guarded path is already staged. Review that deliberate staging decision; run `git commit` through the reviewed merge process, or run `git restore --staged -- .` before retrying auto-commit.'
+        : 'The Git index already contains staged work. Run `git commit` or `git restore --staged -- .` before retrying auto-commit.',
     };
   }
 
@@ -232,7 +232,7 @@ export function autoCommit(projectDir: string, dryRun: boolean = false): AutoCom
       status: 'index_inspection_failed',
       staged: [],
       blocked: [],
-      remedy: 'Auto-commit could not inspect the Git index. Resolve the Git error and retry; no files were staged.',
+      remedy: 'Auto-commit could not inspect the Git index. Run `git status` to inspect the failure, resolve it, then retry; no files were staged.',
     };
   }
 

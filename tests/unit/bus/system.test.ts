@@ -22,6 +22,12 @@ function makePaths(testDir: string, agent: string = 'test-agent'): BusPaths {
   };
 }
 
+function expectActionableGitRemedy(remedy: string | undefined): void {
+  expect(remedy).toEqual(expect.any(String));
+  expect(remedy!.trim().length).toBeGreaterThan(0);
+  expect(remedy).toMatch(/`git (?:commit|restore|status)\b[^`]*`/);
+}
+
 describe('Bus System', () => {
   let testDir: string;
 
@@ -260,9 +266,8 @@ describe('Bus System', () => {
       expect(report.status).toBe('guarded_index_conflict');
       expect(report.preexisting_staged).toEqual(['src/guarded.ts']);
       expect(report.blocked).toEqual(['src/guarded.ts:excluded_directory']);
-      expect(report.remedy).toBe(
-        'A policy-guarded path is already staged. Review that deliberate staging decision; commit it through the reviewed merge process or unstage it yourself before retrying auto-commit.',
-      );
+      expectActionableGitRemedy(report.remedy);
+      expect(report.remedy).toMatch(/policy|deliberate/i);
       expect(report.staged).toEqual([]);
       expect(after).toBe(before);
       expect(after.trim()).toBe('src/guarded.ts');
@@ -308,11 +313,12 @@ describe('Bus System', () => {
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(1);
       expect(reportLine).toBeDefined();
-      expect(JSON.parse(reportLine!)).toMatchObject({
+      const cliReport = JSON.parse(reportLine!);
+      expect(cliReport).toMatchObject({
         status: 'guarded_index_conflict',
         preexisting_staged: ['src/guarded.ts'],
-        remedy: 'A policy-guarded path is already staged. Review that deliberate staging decision; commit it through the reviewed merge process or unstage it yourself before retrying auto-commit.',
       });
+      expectActionableGitRemedy(cliReport.remedy);
       expect(after).toBe(before);
       expect(after.trim()).toBe('src/guarded.ts');
     });
@@ -335,12 +341,38 @@ describe('Bus System', () => {
       expect(report.status).toBe('inherited_index_conflict');
       expect(report.preexisting_staged).toEqual(['human-notes.md']);
       expect(report.blocked).toEqual([]);
-      expect(report.remedy).toBe(
-        'The Git index already contains staged work. Commit or unstage that work before retrying auto-commit.',
-      );
+      expectActionableGitRemedy(report.remedy);
       expect(report.staged).toEqual([]);
       expect(after).toBe(before);
       expect(after.trim()).toBe('human-notes.md');
+    });
+
+    it('emits pairwise-distinct actionable remedies for all index failure classes', () => {
+      mkdirSync(join(gitDir, 'src'), { recursive: true });
+      writeFileSync(join(gitDir, 'src', 'guarded.ts'), 'export const guarded = true;');
+      execFileSync('git', ['add', '--', 'src/guarded.ts'], { cwd: gitDir, stdio: 'pipe' });
+      const guarded = autoCommit(gitDir, false);
+
+      // Resolve the first fixture explicitly, then create an ordinary inherited index.
+      execFileSync('git', ['restore', '--staged', '--', 'src/guarded.ts'], { cwd: gitDir, stdio: 'pipe' });
+      writeFileSync(join(gitDir, 'human-notes.md'), 'deliberately staged');
+      execFileSync('git', ['add', '--', 'human-notes.md'], { cwd: gitDir, stdio: 'pipe' });
+      const inherited = autoCommit(gitDir, false);
+
+      // Positive-control the could-not-observe arm against real Git: rev-parse still
+      // identifies the repository, but reading the deliberately-corrupt index fails.
+      writeFileSync(join(gitDir, '.git', 'index'), 'not a git index');
+      const inspection = autoCommit(gitDir, false);
+
+      expect(guarded.status).toBe('guarded_index_conflict');
+      expect(guarded.preexisting_staged).toEqual(['src/guarded.ts']);
+      expect(inherited.status).toBe('inherited_index_conflict');
+      expect(inherited.preexisting_staged).toEqual(['human-notes.md']);
+      expect(inspection.status).toBe('index_inspection_failed');
+
+      const remedies = [guarded.remedy, inherited.remedy, inspection.remedy];
+      expect(new Set(remedies).size).toBe(3);
+      remedies.forEach(expectActionableGitRemedy);
     });
 
     it('detects a guarded inherited index on a real unborn repository', () => {
