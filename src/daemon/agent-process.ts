@@ -6,6 +6,7 @@ import { AgentPTY } from '../pty/agent-pty.js';
 import { CodexAppServerPTY } from '../pty/codex-app-server-pty.js';
 import { HermesPTY, hermesDbExists } from '../pty/hermes-pty.js';
 import { MessageDedup, injectMessage } from '../pty/inject.js';
+import type { InjectionTrace, InjectionWriteOutcome } from '../pty/inject.js';
 import type { TelegramAPI } from '../telegram/api.js';
 import { ensureDir } from '../utils/atomic.js';
 import { writeCortextosEnv } from '../utils/env.js';
@@ -329,7 +330,11 @@ export class AgentProcess {
    * See issue #346 — both used to surface as a bare `false` and got mistaken
    * for "agent not found" by operators investigating restart/cron failures.
    */
-  injectMessageDetailed(content: string, dedupKey?: string): { ok: true } | { ok: false; code: 'NOT_RUNNING' | 'DEDUPED'; message: string } {
+  injectMessageDetailed(
+    content: string,
+    dedupKey?: string,
+    trace?: InjectionTrace,
+  ): { ok: true } | { ok: false; code: 'NOT_RUNNING' | 'DEDUPED'; message: string } {
     if (!this.pty || this.status !== 'running') {
       return { ok: false, code: 'NOT_RUNNING', message: `agent "${this.name}" is registered but not running (status: ${this.status})` };
     }
@@ -339,7 +344,21 @@ export class AgentProcess {
       return { ok: false, code: 'DEDUPED', message: `inject for "${this.name}" deduped — content matches MessageDedup hash window` };
     }
 
-    injectMessage((data) => this.pty?.write(data), content);
+    const write = (data: string): boolean => {
+      const pty = this.pty;
+      if (!pty || !pty.isAlive()) return false;
+      return pty.write(data, trace);
+    };
+    const onWriteOutcome = trace
+      ? (result: InjectionWriteOutcome) => {
+          const error = result.error ? ` error=${JSON.stringify(result.error)}` : '';
+          this.log(
+            `inbound_delivery stage=${result.stage} attempt_id=${trace.attemptId} ` +
+            `message_ids=${trace.messageIds.join(',') || '-'} outcome=${result.outcome}${error}`,
+          );
+        }
+      : undefined;
+    injectMessage(write, content, 300, { onWriteOutcome });
     return { ok: true };
   }
 

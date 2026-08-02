@@ -54,6 +54,7 @@ describe('injectMessage - deferred submit safety', () => {
 
   it('swallows throw from the deferred Enter callback without crashing', () => {
     const writes: string[] = [];
+    const onWriteOutcome = vi.fn();
     // Caller's write is "safe" during the synchronous paste but starts
     // throwing by the time the deferred Enter fires — simulates PTY teardown.
     let ptyAlive = true;
@@ -63,7 +64,7 @@ describe('injectMessage - deferred submit safety', () => {
     };
 
     // Synchronous calls (paste markers + content) should succeed.
-    expect(() => injectMessage(write, 'hello', 300)).not.toThrow();
+    expect(() => injectMessage(write, 'hello', 300, { onWriteOutcome })).not.toThrow();
     expect(writes.length).toBeGreaterThan(0);
 
     // PTY dies before the 300ms Enter timeout fires.
@@ -75,6 +76,10 @@ describe('injectMessage - deferred submit safety', () => {
     // The warn path in inject.ts confirms the catch branch ran.
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(warnSpy.mock.calls[0][0]).toMatch(/deferred Enter failed/);
+    expect(onWriteOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'deferred_submit',
+      outcome: 'failed',
+    }));
   });
 
   it('swallows a throw from the synchronous paste burst (PTY torn down mid-inject)', () => {
@@ -95,9 +100,10 @@ describe('injectMessage - deferred submit safety', () => {
 
   it('sends CRLF submit normally when the PTY stays alive', () => {
     const writes: string[] = [];
+    const onWriteOutcome = vi.fn();
     const write = (data: string) => { writes.push(data); };
 
-    injectMessage(write, 'hi', 300);
+    injectMessage(write, 'hi', 300, { onWriteOutcome });
     const writesBeforeTimer = writes.length;
     vi.advanceTimersByTime(300);
 
@@ -105,6 +111,25 @@ describe('injectMessage - deferred submit safety', () => {
     expect(writes.length).toBe(writesBeforeTimer + 1);
     expect(writes[writes.length - 1]).toBe(MESSAGE_SUBMIT);
     expect(warnSpy).not.toHaveBeenCalled();
+    expect(onWriteOutcome).toHaveBeenCalledWith({
+      stage: 'deferred_submit',
+      outcome: 'written',
+    });
+  });
+
+  it('reports an explicit skipped outcome when the deferred writer no-ops', () => {
+    const onWriteOutcome = vi.fn();
+    let accepting = true;
+    const write = () => accepting;
+
+    injectMessage(write, 'hi', 300, { onWriteOutcome });
+    accepting = false;
+    vi.advanceTimersByTime(300);
+
+    expect(onWriteOutcome).toHaveBeenCalledWith({
+      stage: 'deferred_submit',
+      outcome: 'skipped',
+    });
   });
 
   it('submits an idle prompt that swallowed the old lone-CR Enter', () => {

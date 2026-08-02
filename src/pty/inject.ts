@@ -5,6 +5,21 @@ const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
 export const MESSAGE_SUBMIT = '\r\n';
 
+export interface InjectionTrace {
+  attemptId: string;
+  messageIds: string[];
+}
+
+export interface InjectionWriteOutcome {
+  stage: 'paste' | 'deferred_submit';
+  outcome: 'written' | 'skipped' | 'failed';
+  error?: string;
+}
+
+export interface InjectionObservability {
+  onWriteOutcome?: (result: InjectionWriteOutcome) => void;
+}
+
 // Key escape sequences for TUI navigation
 export const KEYS = {
   ENTER: '\r',
@@ -62,9 +77,10 @@ export class MessageDedup {
  * @param enterDelay Milliseconds to wait before sending Enter (default 300ms)
  */
 export function injectMessage(
-  write: (data: string) => void,
+  write: (data: string) => boolean | void,
   content: string,
   enterDelay: number = 300,
+  observability: InjectionObservability = {},
 ): void {
   // For very large messages, chunk the write to avoid overwhelming the PTY buffer
   const MAX_CHUNK = 4096;
@@ -77,18 +93,25 @@ export function injectMessage(
   // also covers callers whose write closure throws on a null handle.
   try {
     if (content.length <= MAX_CHUNK) {
-      write(PASTE_START + content + PASTE_END);
+      const written = write(PASTE_START + content + PASTE_END);
+      if (written === false) {
+        observability.onWriteOutcome?.({ stage: 'paste', outcome: 'skipped' });
+      }
     } else {
       // Chunked write for large messages
-      write(PASTE_START);
+      let skipped = write(PASTE_START) === false;
       for (let i = 0; i < content.length; i += MAX_CHUNK) {
-        write(content.slice(i, i + MAX_CHUNK));
+        skipped = write(content.slice(i, i + MAX_CHUNK)) === false || skipped;
       }
-      write(PASTE_END);
+      skipped = write(PASTE_END) === false || skipped;
+      if (skipped) {
+        observability.onWriteOutcome?.({ stage: 'paste', outcome: 'skipped' });
+      }
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`[inject] paste write failed (pty likely torn down): ${msg}`);
+    observability.onWriteOutcome?.({ stage: 'paste', outcome: 'failed', error: msg });
     return;
   }
 
@@ -106,10 +129,15 @@ export function injectMessage(
   // that covers every present and future caller.
   setTimeout(() => {
     try {
-      write(MESSAGE_SUBMIT);
+      const written = write(MESSAGE_SUBMIT);
+      observability.onWriteOutcome?.({
+        stage: 'deferred_submit',
+        outcome: written === false ? 'skipped' : 'written',
+      });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.warn(`[inject] deferred Enter failed (pty likely torn down): ${msg}`);
+      observability.onWriteOutcome?.({ stage: 'deferred_submit', outcome: 'failed', error: msg });
     }
   }, enterDelay);
 }

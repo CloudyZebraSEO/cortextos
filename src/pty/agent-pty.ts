@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'fs';
 import { platform } from 'os';
 import type { AgentConfig, CtxEnv } from '../types/index.js';
 import { OutputBuffer } from './output-buffer.js';
+import type { InjectionTrace } from './inject.js';
 import {
   OAUTH_TOKEN_KEY,
   stripOAuthTokenVariants,
@@ -338,15 +339,16 @@ export class AgentPTY {
   /**
    * Write data to the PTY.
    */
-  write(data: string): void {
+  write(data: string, _trace?: InjectionTrace): boolean {
     // Write-guard (native-crash-0xC0000409-rootcause.md): once kill() has begun,
     // or the PTY is gone, drop the write instead of throwing into a tearing-down
     // ConPTY. Silently no-op so an inject burst that overlaps a teardown cannot
     // crash the child or propagate an uncaught throw up the inject path.
     if (this.killing || !this.pty) {
-      return;
+      return false;
     }
     this.pty.write(data);
+    return true;
   }
 
   /**

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, existsSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { execFile } from 'child_process';
 import { join } from 'path';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { hardRestart } from '../bus/system.js';
 import type { InboxMessage, BusPaths, TelegramMessage, TelegramCallbackQuery } from '../types/index.js';
 import { checkInbox, ackInbox } from '../bus/message.js';
@@ -9,6 +9,7 @@ import { updateApproval } from '../bus/approval.js';
 import { AgentProcess } from './agent-process.js';
 import type { TelegramAPI } from '../telegram/api.js';
 import { KEYS } from '../pty/inject.js';
+import type { InjectionTrace } from '../pty/inject.js';
 import { stripControlChars, sanitizeForPtyInjection, wrapFenceSafe } from '../utils/validate.js';
 import { writeContextStatusFromTranscript } from './context-writer.js';
 import { atomicWriteSync } from '../utils/atomic.js';
@@ -466,9 +467,13 @@ export class FastChecker {
       const messageBlock = pendingMessages.map(msg => msg.formatted).join('');
       const ackIds = pendingMessages.flatMap(msg => msg.ackIds);
       const injectDedupKey = pendingMessages.map(msg => msg.dedupKey ?? `content:${msg.formatted}`).join('\n');
+      const trace: InjectionTrace = {
+        attemptId: randomUUID(),
+        messageIds: ackIds,
+      };
       let injected: InjectResult;
       try {
-        injected = this.injectInboundBlock(messageBlock, injectDedupKey);
+        injected = this.injectInboundBlock(messageBlock, injectDedupKey, trace);
       } catch (err) {
         injected = {
           ok: false,
@@ -489,8 +494,8 @@ export class FastChecker {
         this.clearPendingCron(deliveredPids.filter(p => p.startsWith('cron-')));
         this.log(
           injected.ok
-            ? `Injected ${messageBlock.length} bytes`
-            : `Dropped deduped inbound block (${messageBlock.length} bytes): ${injected.message}`,
+            ? `Inbound injection scheduled attempt_id=${trace.attemptId} message_ids=${trace.messageIds.join(',') || '-'} bytes=${messageBlock.length}`
+            : `Dropped deduped inbound block attempt_id=${trace.attemptId} message_ids=${trace.messageIds.join(',') || '-'} (${messageBlock.length} bytes): ${injected.message}`,
         );
         // Only update typing timestamp for Telegram messages, not inbox/cron.
         // Inbox messages (agent-to-agent, session continuations) must not
@@ -527,12 +532,12 @@ export class FastChecker {
     await this.checkContextStatus();
   }
 
-  private injectInboundBlock(messageBlock: string, dedupKey: string): InjectResult {
+  private injectInboundBlock(messageBlock: string, dedupKey: string, trace: InjectionTrace): InjectResult {
     const agentWithDetailed = this.agent as AgentProcess & {
-      injectMessageDetailed?: (content: string, dedupKey?: string) => InjectResult;
+      injectMessageDetailed?: (content: string, dedupKey?: string, trace?: InjectionTrace) => InjectResult;
     };
     if (typeof agentWithDetailed.injectMessageDetailed === 'function') {
-      return agentWithDetailed.injectMessageDetailed(messageBlock, dedupKey);
+      return agentWithDetailed.injectMessageDetailed(messageBlock, dedupKey, trace);
     }
     return this.agent.injectMessage(messageBlock) ? { ok: true } : { ok: false, code: 'NOT_RUNNING', message: 'legacy injectMessage returned false' };
   }

@@ -80,19 +80,19 @@ describe('AgentPTY write-guard (inject-vs-teardown race)', () => {
     (pty as any).pty = makeFakePty(writes);
     (pty as any)._alive = true;
 
-    pty.write('alive');
+    expect(pty.write('alive')).toBe(true);
     expect(writes).toEqual(['alive']);
 
     pty.kill();
     expect((pty as any).killing).toBe(true);
 
     // A write racing the teardown must be dropped, not thrown.
-    expect(() => pty.write('after-kill')).not.toThrow();
+    expect(pty.write('after-kill')).toBe(false);
     expect(writes).toEqual(['alive']); // 'after-kill' dropped
   });
 
   it('write() no-ops (does not throw) when there is no PTY', () => {
     const pty = new AgentPTY(mockEnv, {});
-    expect(() => pty.write('no-pty')).not.toThrow();
+    expect(pty.write('no-pty')).toBe(false);
   });
 });

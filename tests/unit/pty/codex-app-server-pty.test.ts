@@ -586,6 +586,52 @@ Reply using: cortextos bus send-telegram 7940429114 '<your reply>'
     expect((pty as unknown as { _executing: boolean })._executing).toBe(false);
     expect((pty as unknown as { _turnQueue: unknown[] })._turnQueue).toEqual([]);
   });
+
+  it('correlates an injected message through accepted and completed turn stages', async () => {
+    requestMock.mockResolvedValue({ result: { turn: { id: 'turn-9' } } });
+    const pty = makeReadyPty();
+    const internals = pty as unknown as { handleRpcMessage(message: unknown): void };
+    const trace = { attemptId: 'attempt-1', messageIds: ['msg-1'] };
+
+    pty.write('hello', trace);
+    pty.write('\r', trace);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    let output = pty.getOutputBuffer().getRecent();
+    expect(output).toContain(
+      'inbound_delivery stage=turn_queued attempt_id=attempt-1 message_ids=msg-1',
+    );
+    expect(output).toContain(
+      'inbound_delivery stage=turn_start_accepted attempt_id=attempt-1 message_ids=msg-1 turn_id=turn-9',
+    );
+
+    internals.handleRpcMessage({ method: 'turn/started', params: { turn: { id: 'turn-9' } } });
+    internals.handleRpcMessage({ method: 'turn/completed', params: { turn: { id: 'turn-9' } } });
+    output = pty.getOutputBuffer().getRecent();
+    expect(output).toContain(
+      'inbound_delivery stage=turn_started attempt_id=attempt-1 message_ids=msg-1 turn_id=turn-9',
+    );
+    expect(output).toContain(
+      'inbound_delivery stage=turn_completed attempt_id=attempt-1 message_ids=msg-1 turn_id=turn-9',
+    );
+  });
+
+  it('correlates a failed injected turn with its source message', async () => {
+    requestMock.mockRejectedValue(new Error('turn rejected'));
+    const pty = makeReadyPty();
+    const trace = { attemptId: 'attempt-2', messageIds: ['msg-2'] };
+
+    pty.write('hello', trace);
+    pty.write('\r', trace);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(pty.getOutputBuffer().getRecent()).toContain(
+      'inbound_delivery stage=turn_failed attempt_id=attempt-2 message_ids=msg-2 error="Error: turn rejected"',
+    );
+  });
 });
 
 describe('CodexAppServerPTY extractTelegramPayload media types', () => {

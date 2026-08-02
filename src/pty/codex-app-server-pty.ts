@@ -6,6 +6,7 @@ import { createServer } from 'net';
 import { get as httpGet } from 'http';
 import type { AgentConfig, CtxEnv } from '../types/index.js';
 import { OutputBuffer } from './output-buffer.js';
+import type { InjectionTrace } from './inject.js';
 import type { TelegramAPI } from '../telegram/api.js';
 import { ensureDir, atomicWriteSync } from '../utils/atomic.js';
 import { resolvePaths } from '../utils/paths.js';
@@ -73,6 +74,15 @@ interface GoalResponse {
   } | null;
 }
 
+interface QueuedTurn {
+  input: unknown[];
+  trace?: InjectionTrace;
+}
+
+interface TurnStartResponse {
+  turn?: { id?: string };
+}
+
 const THREAD_PERMISSION_OVERRIDES = {
   approvalPolicy: 'never',
   sandbox: 'danger-full-access',
@@ -103,7 +113,8 @@ export class CodexAppServerPTY {
   private _alive = false;
   private _executing = false;
   private _writeBuffer = '';
-  private _turnQueue: unknown[][] = [];
+  private _turnQueue: QueuedTurn[] = [];
+  private _activeTurnTrace: InjectionTrace | null = null;
   private _turnCompletion: {
     resolve: () => void;
     reject: (err: Error) => void;
@@ -183,8 +194,8 @@ export class CodexAppServerPTY {
     }
   }
 
-  write(data: string): void {
-    if (!this._alive) return;
+  write(data: string, trace?: InjectionTrace): boolean {
+    if (!this._alive) return false;
 
     // Submit on a real submit sequence. Historically this was a lone CR (\r,
     // KEYS.ENTER). injectMessage now sends CRLF (\r\n) — the fix for the
@@ -203,17 +214,27 @@ export class CodexAppServerPTY {
         .trim();
       this._writeBuffer = '';
       if (content) {
-        this.handleInput(content).catch((err) => {
-          this._outputBuffer.push(`[codex-app-server] input failed: ${err}\n`);
+        this.handleInput(content, trace).catch((err) => {
+          this._outputBuffer.push(
+            `[codex-app-server] input failed${this.formatTrace(trace)}: ${err}\n`,
+          );
         });
       }
     } else {
       this._writeBuffer += data;
     }
+    return true;
   }
 
   kill(): void {
     this._alive = false;
+    for (const queued of this._turnQueue) {
+      if (queued.trace) {
+        this._outputBuffer.push(
+          `[codex-app-server] inbound_delivery stage=turn_dropped${this.formatTrace(queued.trace)} reason=adapter_stopped\n`,
+        );
+      }
+    }
     this._turnQueue = [];
     this.rejectTurnCompletion(new Error('Codex app-server stopped'));
     if (this._rpc) {
@@ -254,7 +275,7 @@ export class CodexAppServerPTY {
     this._chatId = chatId;
   }
 
-  private async handleInput(content: string): Promise<void> {
+  private async handleInput(content: string, trace?: InjectionTrace): Promise<void> {
     const extracted = this.extractTelegramPayload(content);
     const input = extracted?.payload ?? content;
     const goalCommand = this.parseGoalCommand(input);
@@ -285,7 +306,7 @@ export class CodexAppServerPTY {
     const turnText = extracted?.replyDirective
       ? `${input}\n\n${extracted.replyDirective}`
       : input;
-    this.queueTurn([{ type: 'text', text: turnText, text_elements: [] }]);
+    this.queueTurn([{ type: 'text', text: turnText, text_elements: [] }], trace);
   }
 
   private extractTelegramPayload(
@@ -600,8 +621,13 @@ export class CodexAppServerPTY {
     return response.result?.data?.[0]?.id || null;
   }
 
-  private queueTurn(input: unknown[]): void {
-    this._turnQueue.push(input);
+  private queueTurn(input: unknown[], trace?: InjectionTrace): void {
+    this._turnQueue.push({ input, trace });
+    if (trace) {
+      this._outputBuffer.push(
+        `[codex-app-server] inbound_delivery stage=turn_queued${this.formatTrace(trace)}\n`,
+      );
+    }
     this.kickDrainQueue();
   }
 
@@ -621,11 +647,21 @@ export class CodexAppServerPTY {
     this._executing = true;
     try {
       while (this._alive && this._turnQueue.length > 0) {
-        const input = this._turnQueue.shift()!;
+        const queued = this._turnQueue.shift()!;
+        this._activeTurnTrace = queued.trace ?? null;
         try {
-          await this.startTurn(input);
+          if (queued.trace) {
+            await this.startTurn(queued.input, queued.trace);
+          } else {
+            await this.startTurn(queued.input);
+          }
         } catch (err) {
+          this._outputBuffer.push(
+            `[codex-app-server] inbound_delivery stage=turn_failed${this.formatTrace(queued.trace)} error=${JSON.stringify(String(err))}\n`,
+          );
           this._outputBuffer.push(`[codex-app-server] dropping failed turn input: ${err}\n`);
+        } finally {
+          this._activeTurnTrace = null;
         }
       }
     } finally {
@@ -636,11 +672,26 @@ export class CodexAppServerPTY {
     }
   }
 
-  private async startTurn(input: unknown[]): Promise<void> {
+  private async startTurn(input: unknown[], trace?: InjectionTrace): Promise<void> {
     if (!this._threadId) throw new Error('No Codex app-server thread is active');
     const completion = this.createTurnCompletion();
-    await this.request('turn/start', { threadId: this._threadId, input, ...TURN_PERMISSION_OVERRIDES });
+    const response = await this.request<TurnStartResponse>('turn/start', {
+      threadId: this._threadId,
+      input,
+      ...TURN_PERMISSION_OVERRIDES,
+    });
+    if (trace) {
+      const turnId = response.result?.turn?.id ?? 'unknown';
+      this._outputBuffer.push(
+        `[codex-app-server] inbound_delivery stage=turn_start_accepted${this.formatTrace(trace)} turn_id=${turnId}\n`,
+      );
+    }
     await completion;
+  }
+
+  private formatTrace(trace?: InjectionTrace): string {
+    if (!trace) return '';
+    return ` attempt_id=${trace.attemptId} message_ids=${trace.messageIds.join(',') || '-'}`;
   }
 
   /**
@@ -741,10 +792,32 @@ export class CodexAppServerPTY {
         break;
       case 'turn/started':
         this.maybeFireTyping();
+        if (this._activeTurnTrace) {
+          const turn = isRecord(params.turn) ? params.turn : null;
+          const turnId = turn && typeof turn.id === 'string'
+            ? turn.id
+            : typeof params.turnId === 'string'
+              ? params.turnId
+              : 'unknown';
+          this._outputBuffer.push(
+            `[codex-app-server] inbound_delivery stage=turn_started${this.formatTrace(this._activeTurnTrace)} turn_id=${turnId}\n`,
+          );
+        }
         this._outputBuffer.push('[codex-app-server] turn started\n');
         break;
       case 'turn/completed':
         this.writeIdleFlag();
+        if (this._activeTurnTrace) {
+          const turn = isRecord(params.turn) ? params.turn : null;
+          const turnId = turn && typeof turn.id === 'string'
+            ? turn.id
+            : typeof params.turnId === 'string'
+              ? params.turnId
+              : 'unknown';
+          this._outputBuffer.push(
+            `[codex-app-server] inbound_delivery stage=turn_completed${this.formatTrace(this._activeTurnTrace)} turn_id=${turnId}\n`,
+          );
+        }
         this._outputBuffer.push('[codex-app-server] turn completed\n');
         this.resolveTurnCompletion();
         break;
