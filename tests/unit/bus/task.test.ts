@@ -170,6 +170,71 @@ describe('Task Management', () => {
       expect(() => completeTask(paths, prefix, 'should not complete')).toThrow(/Ambiguous task id prefix/);
     });
 
+    /**
+     * REGRESSION GUARD — records must be keyed on the RESOLVED id, not the prefix.
+     *
+     * `taskId` reaching these functions may be a TRUNCATED PREFIX, because the
+     * text task table truncates ids short and operators paste what they see.
+     * Every record written downstream (audit, activity event, trajectory) has to
+     * carry the task's REAL id or the analytics rollup keys rows on a prefix that
+     * matches nothing.
+     *
+     * These assert the id CONTENT of the records, not merely that resolution
+     * succeeded — a green suite that only checks "the task completed" cannot tell
+     * a resolved id from a prefix, and that is exactly how this shipped broken.
+     * They also assert EXACT record counts: a duplicated write satisfies any
+     * "at least one" check while corrupting the append-only logs.
+     */
+    const readTrajectoryLines = (root: string): Array<Record<string, unknown>> => {
+      const found: Array<Record<string, unknown>> = [];
+      const walk = (dir: string): void => {
+        for (const name of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, name.name);
+          if (name.isDirectory()) walk(full);
+          else if (name.name === 'trajectory.jsonl') {
+            for (const line of readFileSync(full, 'utf-8').split('\n')) {
+              if (line.trim()) found.push(JSON.parse(line));
+            }
+          }
+        }
+      };
+      walk(root);
+      return found;
+    };
+
+    it('completeTask called with a PREFIX writes trajectory + audit keyed on the RESOLVED id', () => {
+      const fullId = createTask(paths, 'paul', 'acme', 'Prefix-completed task', { assignee: 'boris' });
+      const prefix = fullId.slice(0, fullId.length - 4);
+      expect(prefix).not.toBe(fullId); // the prefix must really be shorter
+
+      completeTask(paths, prefix, 'done via prefix');
+
+      const trajectory = readTrajectoryLines(testDir);
+      expect(trajectory).toHaveLength(1); // exactly one, not "at least one"
+      expect(trajectory[0]?.task_id).toBe(fullId);
+      expect(trajectory[0]?.task_id).not.toBe(prefix);
+      expect(trajectory[0]?.outcome).toBe('completed');
+
+      const audit = readTaskAudit(paths, fullId);
+      expect(audit.map((e) => e.event)).toEqual(['create', 'complete']);
+    });
+
+    it('updateTask(cancelled) called with a PREFIX writes trajectory keyed on the RESOLVED id', () => {
+      const fullId = createTask(paths, 'paul', 'acme', 'Prefix-cancelled task', { assignee: 'boris' });
+      const prefix = fullId.slice(0, fullId.length - 4);
+
+      updateTask(paths, prefix, 'cancelled');
+
+      const trajectory = readTrajectoryLines(testDir);
+      expect(trajectory).toHaveLength(1);
+      expect(trajectory[0]?.task_id).toBe(fullId);
+      expect(trajectory[0]?.task_id).not.toBe(prefix);
+      expect(trajectory[0]?.outcome).toBe('cancelled');
+
+      const audit = readTaskAudit(paths, fullId);
+      expect(audit.map((e) => e.event)).toEqual(['create', 'update']);
+    });
+
     it('emits a task/task_completed activity event for the assignee', () => {
       const taskId = createTask(paths, 'paul', 'acme', 'Complete-event task', {
         assignee: 'boris',

@@ -333,21 +333,24 @@ export function updateTask(
   let prevStatus: TaskStatus | undefined;
   let assignee: string | undefined;
   let taskOrg = '';
+  // Hoisted: `taskId` may be a TRUNCATED PREFIX (the text task table truncates
+  // short), so every record written below must be keyed on the task's real id.
+  // Declared out here because the audit/trajectory writes live outside the try.
+  let resolvedTaskId = taskId;
   try {
     const content = readFileSync(filePath, 'utf-8');
     const task: Task = JSON.parse(content);
-    const resolvedTaskId = task.id || taskId;
+    resolvedTaskId = task.id || taskId;
     prevStatus = task.status;
     assignee = task.assigned_to;
     taskOrg = task.org || '';
     task.status = status;
     task.updated_at = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     atomicWriteSync(filePath, JSON.stringify(task));
-    appendTaskAudit(paths, resolvedTaskId, { event: 'update', agent: assignee || 'unknown', from: prevStatus, to: status });
   } catch (err) {
     throw new Error(`Task ${taskId} update failed: ${err}`);
   }
-  appendTaskAudit(paths, taskId, { event: 'update', agent: assignee || 'unknown', from: prevStatus, to: status });
+  appendTaskAudit(paths, resolvedTaskId, { event: 'update', agent: assignee || 'unknown', from: prevStatus, to: status });
 
   // Trajectory: record the OTHER terminal outcome here (completion is logged
   // by completeTask). Without this, the behavioral-analytics rollup would have
@@ -356,7 +359,7 @@ export function updateTask(
   // Best-effort, nothing here may throw past the persisted status change.
   if (assignee && status === 'cancelled' && prevStatus !== 'cancelled') {
     appendTrajectory(analyticsPathsForTask(paths, filePath), assignee, taskOrg, {
-      task_id: taskId,
+      task_id: resolvedTaskId,
       outcome: 'cancelled',
     });
   }
@@ -604,10 +607,14 @@ export function completeTask(
   let prevStatus: TaskStatus | undefined;
   let assignee: string | undefined;
   let taskOrg: string = '';
+  // Hoisted: `taskId` may be a TRUNCATED PREFIX, so every record written below
+  // must be keyed on the task's real id. Declared out here because the audit,
+  // activity-event and trajectory writes all live outside the try.
+  let resolvedTaskId = taskId;
   try {
     const content = readFileSync(filePath, 'utf-8');
     const task: Task = JSON.parse(content);
-    const resolvedTaskId = task.id || taskId;
+    resolvedTaskId = task.id || taskId;
     prevStatus = task.status;
     assignee = task.assigned_to;
     taskOrg = task.org || '';
@@ -618,23 +625,10 @@ export function completeTask(
       task.result = result;
     }
     atomicWriteSync(filePath, JSON.stringify(task));
-    appendTaskAudit(paths, resolvedTaskId, { event: 'complete', agent: assignee || 'unknown', from: prevStatus, to: 'completed', note: result });
-
-    // Activity-feed event. Best-effort — the task is already persisted.
-    if (assignee) {
-      try {
-        logEvent(paths, assignee, taskOrg, 'task', 'task_completed', 'info', {
-          task_id: resolvedTaskId,
-          ...(result ? { result } : {}),
-        });
-      } catch {
-        // Never let observability break task completion.
-      }
-    }
   } catch (err) {
     throw new Error(`Task ${taskId} complete failed: ${err}`);
   }
-  appendTaskAudit(paths, taskId, { event: 'complete', agent: assignee || 'unknown', from: prevStatus, to: 'completed', note: result });
+  appendTaskAudit(paths, resolvedTaskId, { event: 'complete', agent: assignee || 'unknown', from: prevStatus, to: 'completed', note: result });
 
   // Observability side-effects. The task is already persisted, so NOTHING in
   // this block may throw past completion — an outer guard swallows even the
@@ -648,7 +642,7 @@ export function completeTask(
       //    the trajectory write below).
       try {
         logEvent(eventPaths, assignee, taskOrg, 'task', 'task_completed', 'info', {
-          task_id: taskId,
+          task_id: resolvedTaskId,
           ...(result ? { result } : {}),
         });
       } catch {
@@ -657,7 +651,7 @@ export function completeTask(
 
       // 2. Structured trajectory entry (also internally best-effort).
       appendTrajectory(eventPaths, assignee, taskOrg, {
-        task_id: taskId,
+        task_id: resolvedTaskId,
         outcome: 'completed',
       });
     } catch {
