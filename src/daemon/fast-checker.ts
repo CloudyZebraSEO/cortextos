@@ -429,6 +429,34 @@ export class FastChecker {
     if (plan.hold) {
       // Only background (inbox/cron) traffic is pending while the agent is mid-turn — hold it.
       this.heldInboundCycles += 1;
+      // 🔴 THIS is the primary hold case, and it RETURNS below without reaching the injection
+      // branch. The held entry must be written HERE. An earlier version logged `held` only in the
+      // `else` of `if (plan.injectInbox)` further down — a branch this path never reaches — so a
+      // message held for hundreds of cycles produced no structured event at all while the fleet
+      // read `held=0` as "holding is not happening". Instrumenting the wrong branch is
+      // indistinguishable from the behaviour being absent.
+      if (this.heldInboundCycles === 1
+        || this.heldInboundCycles % HELD_INBOUND_ALERT_CYCLES === 0) {
+        // Episode start is logged immediately; long holds re-report on the same cadence as the
+        // text log. Logging every cycle would write hundreds of entries for a single held message
+        // and drown the signal it exists to carry.
+        const waiting = peekInbox(this.paths);
+        if (waiting.count > 0) {
+          appendInjectLog(
+            this.paths.logDir,
+            injectLogEntry(
+              'held',
+              {
+                messageIds: waiting.ids,
+                queuedCount: waiting.count,
+                oldestQueuedMs: waiting.oldestAgeMs,
+                detail: `agent mid-turn; inbox not pulled (queued, not dropped; held_cycles=${this.heldInboundCycles})`,
+              },
+              new Date(),
+            ),
+          );
+        }
+      }
       if (this.heldInboundCycles === HELD_INBOUND_ALERT_CYCLES || this.heldInboundCycles % HELD_INBOUND_ALERT_CYCLES === 0) {
         this.log(
           `Holding inbound (inbox) messages while agent is active (inbox=${pendingInboxCount}, held_cycles=${this.heldInboundCycles})`,
