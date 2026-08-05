@@ -15,6 +15,7 @@ import {
   PersistentReviewQueue,
   runExternalSkillValidator,
   runStructuralSkillScore,
+  runStructuralSkillTransition,
   runStructuralSpecimenControl,
   validateSkillFile,
 } from '../skills/evolution/index.js';
@@ -101,6 +102,34 @@ skillEvolutionCommand
     } catch (error) {
       printResult({
         state: 'unavailable', code: 'REVIEW_QUEUE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
+
+skillEvolutionCommand
+  .command('evaluate-structural')
+  .description('Compare actual baseline/candidate skill bytes and persist the structural delta')
+  .requiredOption('--baseline <path>', 'Baseline SKILL.md path')
+  .requiredOption('--candidate <path>', 'Candidate SKILL.md path')
+  .requiredOption('--artifact <path>', 'Explicit output path for the durable transition artifact')
+  .requiredOption('--evaluator-version <version>', 'Version recorded with both score vectors')
+  .action((options: {
+    baseline: string; candidate: string; artifact: string; evaluatorVersion: string;
+  }) => {
+    try {
+      const result = runStructuralSkillTransition({
+        baselineFile: options.baseline,
+        candidateFile: options.candidate,
+        artifactPath: options.artifact,
+        evaluatorVersion: options.evaluatorVersion,
+      });
+      printResult(result);
+      setFailureExit(result.state);
+    } catch (error) {
+      printResult({
+        state: 'unavailable', code: 'STRUCTURAL_TRANSITION_UNAVAILABLE',
         reason: error instanceof Error ? error.message : String(error),
       });
       process.exitCode = 1;
