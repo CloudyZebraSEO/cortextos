@@ -178,6 +178,29 @@ describe('skill evolution candidate workspace', () => {
     expect(validateSkillFile(path)).toMatchObject({ state: 'pass', code: 'VALID_SKILL' });
   });
 
+  it('preserves baseline line endings so a behavioral diff does not become an all-file rewrite', () => {
+    const root = tempDir('skill-line-endings-');
+    const source = join(root, 'SKILL.md');
+    const workspace = join(root, 'workspace');
+    const crlfBaseline = baseline.replace(/\n/g, '\r\n');
+    writeFileSync(source, crlfBaseline);
+    const result = materializeCandidate({
+      sourcePath: source,
+      candidateContent: candidate,
+      workspaceDir: workspace,
+      validator: validateSkillFile,
+    });
+
+    expect(result.state).toBe('pass');
+    const written = readFileSync(join(workspace, 'candidate', 'SKILL.md'), 'utf8');
+    expect(written).toContain('\r\n');
+    expect(written.replace(/\r\n/g, '\n')).toBe(candidate);
+    const diff = readFileSync(join(workspace, 'candidate.diff'), 'utf8');
+    expect((diff.match(/^-name:/gm) ?? [])).toHaveLength(0);
+    expect(diff).toContain('-description: Baseline skill');
+    expect(diff).toContain('+description: Improved skill');
+  });
+
   it('invokes the shipped skill-creator validator and preserves its rejection reason', () => {
     const root = tempDir('skill-real-validator-');
     writeFileSync(join(root, 'SKILL.md'), `---\nname: bad_name\ndescription: Invalid name\n---\n`);

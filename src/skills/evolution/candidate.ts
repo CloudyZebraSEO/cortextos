@@ -145,6 +145,11 @@ function writeTextPreservingTerminalNewline(path: string, content: string): void
   atomicWriteSync(path, content.endsWith('\n') ? content.slice(0, -1) : content);
 }
 
+function normalizeLineEndingsLike(baseline: string, candidate: string): string {
+  const newline = baseline.includes('\r\n') ? '\r\n' : '\n';
+  return candidate.replace(/\r?\n/g, newline);
+}
+
 function unifiedDiff(baseline: string, candidate: string): string {
   const before = baseline.replace(/\n$/, '').split('\n');
   const after = candidate.replace(/\n$/, '').split('\n');
@@ -230,8 +235,9 @@ export function materializeCandidate(options: MaterializeCandidateOptions): Gate
   validation?: CandidateValidation;
 } {
   const baseline = readFileSync(options.sourcePath, 'utf8');
+  const candidateContent = normalizeLineEndingsLike(baseline, options.candidateContent);
   const baselineHash = sha256(baseline);
-  const candidateHash = sha256(options.candidateContent);
+  const candidateHash = sha256(candidateContent);
   if (baselineHash === candidateHash) {
     return {
       state: 'fail', code: 'MATERIALIZATION_UNCHANGED', baselineHash, candidateHash,
@@ -242,10 +248,10 @@ export function materializeCandidate(options: MaterializeCandidateOptions): Gate
   const baselinePath = join(options.workspaceDir, 'baseline', 'SKILL.md');
   const candidatePath = join(options.workspaceDir, 'candidate', 'SKILL.md');
   writeTextPreservingTerminalNewline(baselinePath, baseline);
-  writeTextPreservingTerminalNewline(candidatePath, options.candidateContent);
+  writeTextPreservingTerminalNewline(candidatePath, candidateContent);
   writeTextPreservingTerminalNewline(
     join(options.workspaceDir, 'candidate.diff'),
-    unifiedDiff(baseline, options.candidateContent),
+    unifiedDiff(baseline, candidateContent),
   );
   const validation = options.validator(candidatePath);
   if (validation.state !== 'pass') {
