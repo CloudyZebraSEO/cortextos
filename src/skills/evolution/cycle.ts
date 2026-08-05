@@ -10,6 +10,7 @@ import type {
   SkillScoreObservation,
   TranscriptRuntime,
 } from './types.js';
+import { EVOLUTION_BUILD_FINGERPRINT } from './version.js';
 
 export interface EvolutionTarget {
   skill: string;
@@ -38,6 +39,7 @@ export interface RunEvolutionCycleOptions {
 }
 
 export interface EvolutionCycleResult {
+  buildFingerprint: string;
   state: GateState;
   code: string;
   reason?: string;
@@ -57,7 +59,8 @@ export interface EvolutionCycleResult {
 function unavailable(code: string, reason: string): EvolutionCycleResult {
   const runGate = { state: 'unavailable' as const, code, reason };
   return {
-    ...runGate, runGate, observations: [], candidateRequests: [], targets: [],
+    ...runGate, buildFingerprint: EVOLUTION_BUILD_FINGERPRINT,
+    runGate, observations: [], candidateRequests: [], targets: [],
     startOffset: 0, endOffset: 0, replayed: false,
   };
 }
@@ -103,6 +106,12 @@ export async function runEvolutionCycle(
       const artifact = JSON.parse(readFileSync(runPath, 'utf8')) as EvolutionCycleResult & {
         transcriptPath: string;
       };
+      if (artifact.buildFingerprint !== EVOLUTION_BUILD_FINGERPRINT) {
+        return unavailable(
+          'RUN_BUILD_MISMATCH',
+          `Existing run used ${String(artifact.buildFingerprint)}, current build is ${EVOLUTION_BUILD_FINGERPRINT}.`,
+        );
+      }
       if (artifact.transcriptPath !== options.transcriptPath) {
         return unavailable('RUN_ID_COLLISION', 'Existing run ID belongs to a different transcript.');
       }
@@ -181,7 +190,8 @@ export async function runEvolutionCycle(
   }
 
   const result: EvolutionCycleResult & { transcriptPath: string } = {
-    state: 'pass', code: 'EVOLUTION_CYCLE_RECORDED', runGate,
+    state: 'pass', code: 'EVOLUTION_CYCLE_RECORDED',
+    buildFingerprint: EVOLUTION_BUILD_FINGERPRINT, runGate,
     observations, candidateRequests, targets: targetResults,
     startOffset: cursor.offset, endOffset: collected.nextOffset, replayed: false,
     transcriptPath: options.transcriptPath,
@@ -193,4 +203,3 @@ export async function runEvolutionCycle(
   });
   return result;
 }
-

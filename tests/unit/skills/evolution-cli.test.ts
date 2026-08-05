@@ -27,6 +27,40 @@ afterEach(() => {
 });
 
 describe('skill evolution real CLI boundary', () => {
+  it('fails loudly when a deployed adapter expects a stale build fingerprint', () => {
+    const stale = runCli(['fingerprint', '--expected', 'stale-build']);
+    expect(stale.status).toBe(1);
+    expect(JSON.parse(stale.stdout)).toMatchObject({
+      state: 'fail', code: 'BUILD_FINGERPRINT_MISMATCH', expected: 'stale-build',
+    });
+
+    const current = runCli([
+      'fingerprint', '--expected', 'hermes-skill-evolution-v2-2026-08-05',
+    ]);
+    expect(current.status, current.stderr).toBe(0);
+    expect(JSON.parse(current.stdout)).toMatchObject({
+      state: 'pass', code: 'BUILD_FINGERPRINT_MATCH', protocol_version: '2.0.0',
+    });
+  });
+
+  it('scores one actual skill and persists its build-bound vector', () => {
+    const root = tempDir();
+    const artifact = join(root, 'score.json');
+    const skillFile = join(ROOT, 'tests', 'fixtures', 'skill-specimens', 'good', 'SKILL.md');
+    const result = runCli([
+      'score', '--skill-file', skillFile, '--artifact', artifact,
+      '--evaluator-version', 'structural-v1',
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout);
+    expect(output).toMatchObject({
+      state: 'pass', code: 'SKILL_STRUCTURAL_SCORE_RECORDED',
+      build_fingerprint: 'hermes-skill-evolution-v2-2026-08-05',
+      score: { aggregateScore: 50 },
+    });
+    expect(JSON.parse(readFileSync(artifact, 'utf8'))).toEqual(output);
+  });
+
   it('collects exact evidence and commits the explicit cursor through the real CLI', () => {
     const root = tempDir();
     const transcript = join(root, 'transcript.jsonl');

@@ -5,6 +5,8 @@ import { dirname, isAbsolute, join, resolve } from 'path';
 import {
   collectJsonlRecords,
   commitRunAndCursor,
+  EVOLUTION_BUILD_FINGERPRINT,
+  EVOLUTION_PROTOCOL_VERSION,
   evaluateSkillScoreRun,
   evaluateValidationTransition,
   extractSkillEvidence,
@@ -12,6 +14,7 @@ import {
   normalizeSkillFrontmatter,
   PersistentReviewQueue,
   runExternalSkillValidator,
+  runStructuralSkillScore,
   runStructuralSpecimenControl,
   validateSkillFile,
 } from '../skills/evolution/index.js';
@@ -46,6 +49,47 @@ function hashFile(path: string): string {
 
 export const skillEvolutionCommand = new Command('skill-evolution')
   .description('Canonical skill evidence, discrimination, and candidate adapters');
+
+skillEvolutionCommand
+  .command('fingerprint')
+  .description('Prove the running canonical skill-evolution build matches the adapter expectation')
+  .requiredOption('--expected <fingerprint>', 'Build fingerprint expected by the deployed adapter')
+  .action((options: { expected: string }) => {
+    const matches = options.expected === EVOLUTION_BUILD_FINGERPRINT;
+    printResult({
+      state: matches ? 'pass' : 'fail',
+      code: matches ? 'BUILD_FINGERPRINT_MATCH' : 'BUILD_FINGERPRINT_MISMATCH',
+      protocol_version: EVOLUTION_PROTOCOL_VERSION,
+      expected: options.expected,
+      actual: EVOLUTION_BUILD_FINGERPRINT,
+    });
+    if (!matches) process.exitCode = 1;
+  });
+
+skillEvolutionCommand
+  .command('score')
+  .description('Score one actual SKILL.md and persist artifact-bound evidence')
+  .requiredOption('--skill-file <path>', 'Target SKILL.md path')
+  .requiredOption('--artifact <path>', 'Explicit output path for the durable score artifact')
+  .requiredOption('--evaluator-version <version>', 'Version recorded with the score vector')
+  .action((options: { skillFile: string; artifact: string; evaluatorVersion: string }) => {
+    try {
+      const result = runStructuralSkillScore({
+        skillFile: options.skillFile,
+        artifactPath: options.artifact,
+        evaluatorVersion: options.evaluatorVersion,
+      });
+      printResult(result);
+      setFailureExit(result.state);
+    } catch (error) {
+      printResult({
+        state: 'unavailable', code: 'SKILL_SCORE_UNAVAILABLE',
+        build_fingerprint: EVOLUTION_BUILD_FINGERPRINT,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
 
 skillEvolutionCommand
   .command('review-enqueue')

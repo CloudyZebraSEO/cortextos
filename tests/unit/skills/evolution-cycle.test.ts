@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { runEvolutionCycle } from '../../../src/skills/evolution';
+import { EVOLUTION_BUILD_FINGERPRINT } from '../../../src/skills/evolution/version';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -55,6 +56,7 @@ describe('continuous skill evolution cycle', () => {
     });
 
     expect(result).toMatchObject({ state: 'pass', code: 'EVOLUTION_CYCLE_RECORDED' });
+    expect(result.buildFingerprint).toBe(EVOLUTION_BUILD_FINGERPRINT);
     expect(result.runGate).toMatchObject({ state: 'pass', code: 'DISCRIMINATING_RUN' });
     expect(result.candidateRequests).toEqual([
       { skill: 'heartbeat', targetHash: 'heartbeat-hash', reason: 'triggered' },
@@ -146,5 +148,29 @@ describe('continuous skill evolution cycle', () => {
     expect(scoreCalls).toBe(2);
     expect(JSON.parse(readFileSync(join(stateDir, 'cursor.json'), 'utf8')))
       .toEqual({ transcript: transcriptPath, offset: replay.endOffset });
+  });
+
+  it('refuses to replay a run artifact from a different build fingerprint', async () => {
+    const root = tempDir();
+    const stateDir = join(root, 'state');
+    const transcriptPath = writeTranscript(root);
+    const options = {
+      stateDir, runId: 'cycle-stale-build', runtime: 'claude' as const, transcriptPath, targets,
+      scoreEvidence: async (target: (typeof targets)[number]) => ({
+        state: 'pass' as const, vector: { score: target.skill === 'heartbeat' ? 1 : 2 },
+      }),
+      shouldCreateCandidate: () => false,
+    };
+    await runEvolutionCycle(options);
+    const runPath = join(stateDir, 'runs', 'cycle-stale-build.json');
+    const artifact = JSON.parse(readFileSync(runPath, 'utf8'));
+    artifact.buildFingerprint = 'stale-build';
+    writeFileSync(runPath, JSON.stringify(artifact));
+
+    const replay = await runEvolutionCycle(options);
+    expect(replay).toMatchObject({
+      state: 'unavailable', code: 'RUN_BUILD_MISMATCH',
+      buildFingerprint: EVOLUTION_BUILD_FINGERPRINT,
+    });
   });
 });

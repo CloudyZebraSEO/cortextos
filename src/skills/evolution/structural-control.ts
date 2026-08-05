@@ -11,6 +11,7 @@ import {
   type SpecimenName,
 } from './specimen-control.js';
 import { scoreSkillStructure } from './structural-scorer.js';
+import { EVOLUTION_BUILD_FINGERPRINT } from './version.js';
 
 function sha256(content: string): string {
   return createHash('sha256').update(content).digest('hex');
@@ -20,6 +21,7 @@ export interface StructuralControlArtifact {
   state: GateState;
   code: string;
   evaluator: { id: 'deterministic-structural'; version: string };
+  build_fingerprint: string;
   run_at: string;
   fixture_root: string;
   length_control: ReturnType<typeof assertLengthInversion>;
@@ -83,6 +85,7 @@ export function runStructuralSpecimenControl(options: {
     state,
     code,
     evaluator: { id: 'deterministic-structural', version: options.evaluatorVersion },
+    build_fingerprint: EVOLUTION_BUILD_FINGERPRINT,
     run_at: (options.now ?? new Date()).toISOString(),
     fixture_root: fixtureRoot,
     length_control: lengthControl,

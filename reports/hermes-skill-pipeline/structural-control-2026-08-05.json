@@ -5,7 +5,8 @@
     "id": "deterministic-structural",
     "version": "structural-v1"
   },
-  "run_at": "2026-08-05T14:41:25.735Z",
+  "build_fingerprint": "hermes-skill-evolution-v2-2026-08-05",
+  "run_at": "2026-08-05T14:56:51.791Z",
   "fixture_root": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\tests\\fixtures\\skill-specimens",
   "length_control": {
     "ok": true,
