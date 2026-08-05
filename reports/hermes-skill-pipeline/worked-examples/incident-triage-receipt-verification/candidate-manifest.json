@@ -1,0 +1,15 @@
+{
+  "state": "pass",
+  "code": "CANDIDATE_MATERIALIZED",
+  "baseline_hash": "e4f15ca0cc58ef01db07883863361d91e632a96c690e24c696c907c706403ea3",
+  "candidate_hash": "98cbdc530f90ce8aa59e612c34bce0f368e32bf1a89bb43fd7f001b3fd4d4786",
+  "baseline_path": "baseline/SKILL.md",
+  "candidate_path": "candidate/SKILL.md",
+  "diff_path": "candidate.diff",
+  "validation": {
+    "state": "pass",
+    "code": "EXTERNAL_VALIDATION_PASSED",
+    "exitCode": 0,
+    "output": "Skill is valid!"
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "reviewer": "atlas",
+  "review_source": {
+    "historical_candidates_message_id": "1785941627167-atlas-duztw",
+    "behavioral_candidate_message_id": "1785945763890-atlas-m0us5",
+    "bounded_threat_model_message_id": "1785945861834-atlas-hod7d",
+    "live_control_close_message_id": "1785946111194-atlas-vykpz",
+    "delivery": "recovered from processed/codex; not injected live"
+  },
+  "receipts": [
+    "skill-evolution-revert-to-red-proof-2026-08-05",
+    "skill-evolution-subprocess-error-boundary-2026-08-05",
+    "skill-evolution-incident-triage-receipt-verification-2026-08-05-v3"
+  ],
+  "superseded_receipts": [
+    {
+      "request_id": "skill-evolution-incident-triage-receipt-verification-2026-08-05",
+      "reason": "The immutable receipt remains historical, but candidate.diff and the timestamped structural evaluation were regenerated after CRLF-safe diff rendering. It does not cover the replacement artifact hashes."
+    },
+    {
+      "request_id": "skill-evolution-incident-triage-receipt-verification-2026-08-05-v2",
+      "reason": "The immutable receipt remains historical, but the executable candidate and whitespace-clean zero-context diff changed after this review. The v3 receipt covers the final hashes."
+    }
+  ],
+  "historical_candidates": {
+    "mechanism": "CONCUR",
+    "criterion_2": "DO_NOT_CONCUR",
+    "reason": "Both transitions are byte-identical frontmatter-only validator-conformance fixes; they prove pipeline plumbing, not behavioral skill improvement."
+  },
+  "behavioral_candidate": {
+    "criterion_2": "CONCUR",
+    "promotion": "CONCUR",
+    "reason": "The final v3 candidate changes a behavioral instruction and acceptance condition on the two dimensions predicted before evaluation (17 to 22), is executable, and passed a live two-agent missing-to-found control. Before Atlas replied, the producer observed rc1 CONSUMER_RECEIPT_MISSING; after Atlas authored the signed reply, it observed rc0 CONSUMER_RECEIPT_FOUND for the exact original message, receipt message, and token.",
+    "live_control": {
+      "original_message_id": "1785945931838-codex-ldflf",
+      "receipt_message_id": "1785945956403-atlas-m1vss",
+      "consumer": "atlas",
+      "before": "inconclusive / CONSUMER_RECEIPT_MISSING / rc1",
+      "after": "pass / CONSUMER_RECEIPT_FOUND / rc0",
+      "receipt_location": "processed",
+      "received_at": "2026-08-05T16:05:56.000Z"
+    }
+  },
+  "limitation": "This summary was transcribed by the producer from consumer-authored messages. The receipt files are the consumer-authored durable records; this file is not a substitute for them. Receipts are delivery instruments under the honest-fleet operating model, not attestation instruments: the fleet-shared signing key provides operational attribution, not cryptographic nonrepudiation."
+}

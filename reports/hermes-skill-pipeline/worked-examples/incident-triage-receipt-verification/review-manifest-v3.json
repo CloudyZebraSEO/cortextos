@@ -1,0 +1,21 @@
+{
+  "requestId": "skill-evolution-incident-triage-receipt-verification-2026-08-05-v3",
+  "candidateSkill": "incident-triage-receipt-verification",
+  "producer": "codex",
+  "consumer": "atlas",
+  "artifacts": [
+    {
+      "path": "incident-triage-receipt-verification/candidate/SKILL.md",
+      "hash": "98cbdc530f90ce8aa59e612c34bce0f368e32bf1a89bb43fd7f001b3fd4d4786"
+    },
+    {
+      "path": "incident-triage-receipt-verification/candidate.diff",
+      "hash": "ad1d8e4b13d1f3b40725b55449fe943563d249f7c9b5a7f12234cc16cb8b7b98"
+    },
+    {
+      "path": "incident-triage-receipt-verification/structural-evaluation.json",
+      "hash": "9acae9cce58b1dd717c7ed200d44b93cecc98e26c4d3eb2dc86924268ec59685"
+    }
+  ],
+  "createdAt": "2026-08-05T16:00:08.113Z"
+}

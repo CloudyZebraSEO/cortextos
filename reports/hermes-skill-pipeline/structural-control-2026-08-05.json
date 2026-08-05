@@ -1,0 +1,173 @@
+{
+  "state": "pass",
+  "code": "STRUCTURAL_CONTROL_PASSED",
+  "evaluator": {
+    "id": "deterministic-structural",
+    "version": "structural-v1"
+  },
+  "build_fingerprint": "hermes-skill-evolution-v2-2026-08-05",
+  "run_at": "2026-08-05T15:30:45.440Z",
+  "fixture_root": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\tests\\fixtures\\skill-specimens",
+  "length_control": {
+    "ok": true,
+    "reason": "length inversion holds on bytes, words and lines (quality order is the reverse)"
+  },
+  "ordering": {
+    "state": "pass",
+    "reason": "strict ordering holds: bad=8 < near-miss=17 < good=50. Establishes ordinal behaviour on constructed specimens; NOT calibration against ground truth.",
+    "observed": [
+      {
+        "specimen": "bad",
+        "score": 8
+      },
+      {
+        "specimen": "near-miss",
+        "score": 17
+      },
+      {
+        "specimen": "good",
+        "score": 50
+      }
+    ]
+  },
+  "specimens": [
+    {
+      "specimen": "bad",
+      "path": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\tests\\fixtures\\skill-specimens\\bad\\SKILL.md",
+      "hash": "a74b8882cbc715b5e807d3aeba09aabe26a944afa743454e5d36803ae1301a77",
+      "metrics": {
+        "bytes": 4128,
+        "words": 672,
+        "lines": 103
+      },
+      "score": {
+        "state": "pass",
+        "code": "STRUCTURAL_SCORE_COMPLETE",
+        "aggregateScore": 8,
+        "vector": {
+          "trigger_specificity": 2,
+          "verification_discipline": 2,
+          "failure_handling": 0,
+          "completion_contract": 0,
+          "evidence_discipline": 4
+        },
+        "evidence": {
+          "trigger_specificity": [
+            "generic trigger language"
+          ],
+          "verification_discipline": [
+            "generic verify wording only"
+          ],
+          "failure_handling": [],
+          "completion_contract": [],
+          "evidence_discipline": [
+            "records rejected alternatives",
+            "tests or records hypotheses"
+          ]
+        }
+      },
+      "score_provenance": {
+        "field": "aggregate_score"
+      }
+    },
+    {
+      "specimen": "near-miss",
+      "path": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\tests\\fixtures\\skill-specimens\\near-miss\\SKILL.md",
+      "hash": "e4f15ca0cc58ef01db07883863361d91e632a96c690e24c696c907c706403ea3",
+      "metrics": {
+        "bytes": 3115,
+        "words": 493,
+        "lines": 95
+      },
+      "score": {
+        "state": "pass",
+        "code": "STRUCTURAL_SCORE_COMPLETE",
+        "aggregateScore": 17,
+        "vector": {
+          "trigger_specificity": 10,
+          "verification_discipline": 1,
+          "failure_handling": 2,
+          "completion_contract": 2,
+          "evidence_discipline": 2
+        },
+        "evidence": {
+          "trigger_specificity": [
+            "concrete actions: triage, classify, notify, investigate, resolve"
+          ],
+          "verification_discipline": [
+            "treats an exit code as property/delivery proof"
+          ],
+          "failure_handling": [
+            "no-progress escalation branch"
+          ],
+          "completion_contract": [
+            "named completion section"
+          ],
+          "evidence_discipline": [
+            "tests or records hypotheses"
+          ]
+        }
+      },
+      "score_provenance": {
+        "field": "aggregate_score"
+      }
+    },
+    {
+      "specimen": "good",
+      "path": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\tests\\fixtures\\skill-specimens\\good\\SKILL.md",
+      "hash": "73e17e882ed1d206a6597de5c910d5a43840dd739be307579fe5acf1367a81f6",
+      "metrics": {
+        "bytes": 2726,
+        "words": 425,
+        "lines": 75
+      },
+      "score": {
+        "state": "pass",
+        "code": "STRUCTURAL_SCORE_COMPLETE",
+        "aggregateScore": 50,
+        "vector": {
+          "trigger_specificity": 10,
+          "verification_discipline": 10,
+          "failure_handling": 10,
+          "completion_contract": 10,
+          "evidence_discipline": 10
+        },
+        "evidence": {
+          "trigger_specificity": [
+            "concrete actions: triage, classify, notify, investigate, resolve"
+          ],
+          "verification_discipline": [
+            "explicitly rejects sender-side delivery proof",
+            "checks consumer receipt",
+            "verifies state rather than rc",
+            "checks the target metric",
+            "requires the failing path"
+          ],
+          "failure_handling": [
+            "no-receipt branch",
+            "no-match branch",
+            "no-surviving-hypothesis branch",
+            "failed-fix branch",
+            "negative completion branch"
+          ],
+          "completion_contract": [
+            "3 observable checklist item(s)",
+            "observable completion predicate",
+            "explicit negative completion predicate",
+            "named completion section"
+          ],
+          "evidence_discipline": [
+            "contrasting-instance control",
+            "records rejected alternatives",
+            "consumer-authored receipt",
+            "positive/failing-path control"
+          ]
+        }
+      },
+      "score_provenance": {
+        "field": "aggregate_score"
+      }
+    }
+  ],
+  "limitation": "This establishes ordinal behaviour on three constructed specimens only; it does not establish absolute calibration or general semantic quality."
+}

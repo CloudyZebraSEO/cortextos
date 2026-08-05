@@ -2,7 +2,10 @@ import { Command } from 'commander';
 import { spawnSync, execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { sendMessage, checkInbox, ackInbox, checkInboxHealth } from '../bus/message.js';
+import {
+  sendMessage, checkInbox, ackInbox, checkInboxHealth,
+  checkConsumerReceipt, createConsumerReceiptToken, formatConsumerReceipt,
+} from '../bus/message.js';
 import { sweepOrphanLockTemps } from '../utils/lock.js';
 import { validateAgentName, validateTaskId } from '../utils/validate.js';
 import { createTask, updateTask, completeTask, claimTask, readTaskAudit, checkTaskDependencies, compactTasks, listTasks, checkStaleTasks, archiveTasks, checkHumanTasks } from '../bus/task.js';
@@ -31,6 +34,7 @@ import { IPCClient } from '../daemon/ipc-server.js';
 import { TelegramAPI } from '../telegram/api.js';
 import { logOutboundMessage, cacheLastSent } from '../telegram/logging.js';
 import type { Priority, Task, TaskStatus, EventCategory, EventSeverity, ApprovalCategory, ApprovalStatus, OrgContext, CronDefinition } from '../types/index.js';
+import { skillEvolutionCommand } from './skill-evolution.js';
 
 /**
  * Check if the org requires deliverables and the task has none attached.
@@ -73,6 +77,8 @@ function checkDeliverableRequirement(taskId: string, frameworkRoot: string, org:
 
 export const busCommand = new Command('bus')
   .description('Bus commands for agent messaging, tasks, and events');
+
+busCommand.addCommand(skillEvolutionCommand);
 
 busCommand
   .command('send-message')
@@ -135,6 +141,49 @@ busCommand
     const paths = resolvePaths(env.agentName, env.instanceId, env.org);
     const messages = checkInbox(paths);
     console.log(JSON.stringify(messages));
+  });
+
+busCommand
+  .command('receipt-token')
+  .description('Generate an unpredictable token for a consumer receipt challenge')
+  .action(() => {
+    console.log(createConsumerReceiptToken());
+  });
+
+busCommand
+  .command('receipt-reply')
+  .description('Send a structured consumer-authored receipt reply')
+  .argument('<to>', 'Original producer agent')
+  .argument('<message-id>', 'Original challenged message ID')
+  .requiredOption('--token <token>', 'Unpredictable token from the original challenge')
+  .action((to: string, messageId: string, opts: { token: string }) => {
+    validateAgentName(to);
+    const env = resolveEnv();
+    const paths = resolvePaths(env.agentName, env.instanceId, env.org);
+    const text = formatConsumerReceipt(messageId, opts.token);
+    const receiptMessageId = sendMessage(
+      paths, env.agentName, to, 'normal', text, messageId,
+    );
+    console.log(JSON.stringify({
+      state: 'pass', code: 'CONSUMER_RECEIPT_SENT',
+      originalMessageId: messageId, receiptMessageId,
+      consumer: env.agentName, producer: to,
+      limitation: 'Sender acceptance of this reply is not receipt; the producer must run check-receipt.',
+    }, null, 2));
+  });
+
+busCommand
+  .command('check-receipt')
+  .description('Non-consumingly verify a signed consumer-authored reply challenge')
+  .argument('<consumer>', 'Expected consumer agent')
+  .argument('<message-id>', 'Original challenged message ID')
+  .requiredOption('--token <token>', 'Unpredictable token included in the original challenge')
+  .action((consumer: string, messageId: string, opts: { token: string }) => {
+    const env = resolveEnv();
+    const paths = resolvePaths(env.agentName, env.instanceId, env.org);
+    const result = checkConsumerReceipt(paths, env.agentName, consumer, messageId, opts.token);
+    console.log(JSON.stringify(result, null, 2));
+    if (result.state !== 'pass') process.exitCode = 1;
   });
 
 busCommand

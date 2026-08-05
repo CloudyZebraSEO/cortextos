@@ -1,0 +1,13 @@
+{
+  "requestId": "skill-evolution-subprocess-error-boundary-2026-08-05",
+  "candidateSkill": "subprocess-error-boundary-verification",
+  "producer": "codex",
+  "consumer": "atlas",
+  "artifacts": [
+    {
+      "path": "subprocess-error-boundary-verification/candidate/SKILL.md",
+      "hash": "7e7d89ebccb9bf5866407df9514db0136b65f8127b51216c57150497be8a6725"
+    }
+  ],
+  "createdAt": "2026-08-05T14:52:00.000Z"
+}
