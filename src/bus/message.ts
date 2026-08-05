@@ -138,6 +138,7 @@ export type ConsumerReceiptCheck =
     consumer: string;
     location: ConsumerReceiptLocation;
     receivedAt: string;
+    limitation: string;
   }
   | {
     state: 'inconclusive';
@@ -268,8 +269,9 @@ function readReceiptMessages(paths: BusPaths): {
  *
  * The signed JSON body repeats the original message id because the legacy bus HMAC
  * does not cover `reply_to`. The unpredictable token must be placed in the original
- * challenge before sending; this query proves the named consumer authored a reply
- * containing it, not where the consumer learned it.
+ * challenge before sending. Under the honest-fleet operating model this records a
+ * reply attributed to the named consumer, but the signing key is fleet-shared: it
+ * is not cryptographic nonrepudiation against an agent deliberately spoofing `from`.
  */
 export function checkConsumerReceipt(
   paths: BusPaths,
@@ -333,6 +335,7 @@ export function checkConsumerReceipt(
         state: 'pass', code: 'CONSUMER_RECEIPT_FOUND',
         originalMessageId, receiptMessageId: message.id, consumer: expectedConsumer,
         location, receivedAt: message.timestamp,
+        limitation: 'The bus signing key is fleet-shared; consumer identity is operational attribution, not cryptographic nonrepudiation.',
       };
     }
   }
