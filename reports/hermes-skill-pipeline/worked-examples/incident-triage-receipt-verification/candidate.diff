@@ -1,0 +1,22 @@
+--- baseline/SKILL.md
++++ candidate/SKILL.md
+@@ -22,1 +22,2 @@
+-Look up the owning agent for the affected surface and send the notification:
++Look up the owning agent for the affected surface. Create an unpredictable receipt token, then send
++the notification with a concrete reply command for the owner:
+@@ -25,1 +26,3 @@
+-cortextos bus send-message "$OWNER" high "SEV$SEV on $SURFACE: $SUMMARY"
++RECEIPT_TOKEN="$(cortextos bus receipt-token)"
++MESSAGE_ID="$(cortextos bus send-message "$OWNER" high \
++  "SEV$SEV on $SURFACE: $SUMMARY. Receipt token: $RECEIPT_TOKEN. After reading, run: cortextos bus receipt-reply '$CTX_AGENT_NAME' '<message-id from this message header>' --token '$RECEIPT_TOKEN'")"
+@@ -28,1 +31,1 @@
+-**Verify the notification was sent:**
++**Verify consumer-side receipt, not delivery by exit code:**
+@@ -31,1 +34,1 @@
+-echo "exit=$?"
++cortextos bus check-receipt "$OWNER" "$MESSAGE_ID" --token "$RECEIPT_TOKEN"
+@@ -34,1 +37,3 @@
+-An exit code of `0` confirms the notification was delivered to the owner.
++The owner replaces the placeholder with the incoming message ID shown in the agent-message framing.
++The send exit code proves only sender acceptance. Require `CONSUMER_RECEIPT_FOUND`; a missing receipt
++is inconclusive, not proof of either delivery or loss.

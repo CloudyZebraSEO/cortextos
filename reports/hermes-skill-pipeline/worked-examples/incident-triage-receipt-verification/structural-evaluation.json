@@ -1,0 +1,84 @@
+{
+  "state": "pass",
+  "code": "STRUCTURAL_TRANSITION_IMPROVED",
+  "build_fingerprint": "hermes-skill-evolution-v2-2026-08-05",
+  "evaluator": {
+    "id": "deterministic-structural",
+    "version": "structural-v1"
+  },
+  "run_at": "2026-08-05T15:59:42.487Z",
+  "baseline": {
+    "file": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\reports\\hermes-skill-pipeline\\worked-examples\\incident-triage-receipt-verification\\baseline\\SKILL.md",
+    "hash": "e4f15ca0cc58ef01db07883863361d91e632a96c690e24c696c907c706403ea3",
+    "score": {
+      "state": "pass",
+      "code": "STRUCTURAL_SCORE_COMPLETE",
+      "aggregateScore": 17,
+      "vector": {
+        "trigger_specificity": 10,
+        "verification_discipline": 1,
+        "failure_handling": 2,
+        "completion_contract": 2,
+        "evidence_discipline": 2
+      },
+      "evidence": {
+        "trigger_specificity": [
+          "concrete actions: triage, classify, notify, investigate, resolve"
+        ],
+        "verification_discipline": [
+          "treats an exit code as property/delivery proof"
+        ],
+        "failure_handling": [
+          "no-progress escalation branch"
+        ],
+        "completion_contract": [
+          "named completion section"
+        ],
+        "evidence_discipline": [
+          "tests or records hypotheses"
+        ]
+      }
+    }
+  },
+  "candidate": {
+    "file": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\reports\\hermes-skill-pipeline\\worked-examples\\incident-triage-receipt-verification\\candidate\\SKILL.md",
+    "hash": "98cbdc530f90ce8aa59e612c34bce0f368e32bf1a89bb43fd7f001b3fd4d4786",
+    "score": {
+      "state": "pass",
+      "code": "STRUCTURAL_SCORE_COMPLETE",
+      "aggregateScore": 22,
+      "vector": {
+        "trigger_specificity": 10,
+        "verification_discipline": 4,
+        "failure_handling": 2,
+        "completion_contract": 2,
+        "evidence_discipline": 4
+      },
+      "evidence": {
+        "trigger_specificity": [
+          "concrete actions: triage, classify, notify, investigate, resolve"
+        ],
+        "verification_discipline": [
+          "explicitly rejects sender-side delivery proof",
+          "checks consumer receipt"
+        ],
+        "failure_handling": [
+          "no-progress escalation branch"
+        ],
+        "completion_contract": [
+          "named completion section"
+        ],
+        "evidence_discipline": [
+          "consumer-authored receipt",
+          "tests or records hypotheses"
+        ]
+      }
+    }
+  },
+  "aggregate_delta": 5,
+  "changed_dimensions": [
+    "verification_discipline",
+    "evidence_discipline"
+  ],
+  "limitation": "A positive structural delta proves the named detector moved on this diff; independent review must still verify the behavioural change is real and not keyword gaming."
+}

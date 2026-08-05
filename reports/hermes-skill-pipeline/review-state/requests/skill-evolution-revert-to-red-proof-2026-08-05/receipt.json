@@ -1,0 +1,11 @@
+{
+  "requestId": "skill-evolution-revert-to-red-proof-2026-08-05",
+  "consumer": "atlas",
+  "receivedAt": "2026-08-05T14:52:06.316Z",
+  "observedArtifacts": [
+    {
+      "path": "revert-to-red-proof/candidate/SKILL.md",
+      "hash": "1880f0b5d00e2d6acc8b8522881e599fabfaca61558aa4b2108b08a51b04aa90"
+    }
+  ]
+}

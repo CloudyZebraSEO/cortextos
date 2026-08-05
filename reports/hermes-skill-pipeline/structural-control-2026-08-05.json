@@ -6,7 +6,7 @@
     "version": "structural-v1"
   },
   "build_fingerprint": "hermes-skill-evolution-v2-2026-08-05",
-  "run_at": "2026-08-05T14:56:51.791Z",
+  "run_at": "2026-08-05T15:30:45.440Z",
   "fixture_root": "C:\\Users\\steve\\cortextos\\.worktrees\\hermes-skill-evolution\\tests\\fixtures\\skill-specimens",
   "length_control": {
     "ok": true,
@@ -65,6 +65,9 @@
             "tests or records hypotheses"
           ]
         }
+      },
+      "score_provenance": {
+        "field": "aggregate_score"
       }
     },
     {
@@ -104,6 +107,9 @@
             "tests or records hypotheses"
           ]
         }
+      },
+      "score_provenance": {
+        "field": "aggregate_score"
       }
     },
     {
@@ -157,6 +163,9 @@
             "positive/failing-path control"
           ]
         }
+      },
+      "score_provenance": {
+        "field": "aggregate_score"
       }
     }
   ],
