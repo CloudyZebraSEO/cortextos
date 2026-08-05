@@ -7,6 +7,7 @@ import {
   assertLengthInversion,
   judgeOrdering,
   measure,
+  readAggregateScore,
   type GateState,
   type SpecimenName,
 } from './specimen-control.js';
@@ -61,10 +62,8 @@ export function runStructuralSpecimenControl(options: {
   const lengthControl = assertLengthInversion(contents);
   const unreadable = specimens.filter(item => item.score.state !== 'pass');
   const ordering = unreadable.length === 0
-    ? judgeOrdering(specimens.map(item => ({
-        specimen: item.specimen,
-        aggregateScore: item.score.aggregateScore,
-        sourceField: 'aggregate_score',
+    ? judgeOrdering(specimens.map(item => readAggregateScore(item.specimen, {
+        aggregate_score: item.score.aggregateScore,
       })))
     : null;
 

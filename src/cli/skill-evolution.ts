@@ -1,5 +1,4 @@
 import { Command } from 'commander';
-import { createHash } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
 import { dirname, isAbsolute, join, resolve } from 'path';
 import {
@@ -12,6 +11,7 @@ import {
   extractSkillEvidence,
   materializeCandidate,
   normalizeSkillFrontmatter,
+  observeArtifact,
   PersistentReviewQueue,
   runExternalSkillValidator,
   runStructuralSkillScore,
@@ -41,10 +41,6 @@ function readCursorOffset(stateDir: string): number {
 
 function readJsonFile<T>(path: string): T {
   return JSON.parse(readFileSync(path, 'utf8')) as T;
-}
-
-function hashFile(path: string): string {
-  return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
 export const skillEvolutionCommand = new Command('skill-evolution')
@@ -182,7 +178,7 @@ skillEvolutionCommand
         const observedPath = isAbsolute(artifact.path)
           ? artifact.path
           : resolve(options.artifactRoot, artifact.path);
-        return { path: artifact.path, hash: hashFile(observedPath) };
+        return observeArtifact(artifact.path, () => readFileSync(observedPath));
       });
       const receipt = {
         requestId: options.requestId,

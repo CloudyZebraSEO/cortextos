@@ -30,6 +30,14 @@ export type SpecimenName = (typeof SPECIMEN_ORDER)[number];
  */
 export type GateState = "pass" | "fail" | "unavailable" | "inconclusive";
 
+declare const ProvenanceBrand: unique symbol;
+
+/** Proof of which field was read, mintable only by `readAggregateScore`. */
+export interface ScoreProvenance {
+  readonly field: string;
+  readonly [ProvenanceBrand]: true;
+}
+
 export interface SpecimenScore {
   specimen: SpecimenName;
   /**
@@ -40,8 +48,8 @@ export interface SpecimenScore {
    * unanimous "all specimens identical" result out of `null === null`.
    */
   aggregateScore: number | null;
-  /** Which field this was read from. Recorded so a dead reader is identifiable after the fact. */
-  sourceField: string;
+  /** Minted by `readAggregateScore`; ordinary callers cannot hand-label an unrelated value. */
+  provenance: ScoreProvenance;
 }
 
 export interface OrderingVerdict {
@@ -54,6 +62,21 @@ export interface OrderingVerdict {
 
 /** The canonical score field. Reading `total` or `score` instead yields null for every row. */
 export const SCORE_FIELD = "aggregate_score";
+
+/**
+ * The only sanctioned score reader. Missing, non-finite, and stringified scores are unreadable,
+ * never zero. The compile-time brand prevents an ordinary caller from divorcing provenance from
+ * the read that produced it; an explicit cast can still bypass this and is outside the guarantee.
+ */
+export function readAggregateScore(
+  specimen: SpecimenName,
+  row: Record<string, unknown> | null | undefined,
+): SpecimenScore {
+  const provenance = { field: SCORE_FIELD } as unknown as ScoreProvenance;
+  const raw = row?.[SCORE_FIELD];
+  const usable = typeof raw === "number" && Number.isFinite(raw);
+  return { specimen, aggregateScore: usable ? raw : null, provenance };
+}
 
 /**
  * Rule on a set of specimen scores.
@@ -80,12 +103,12 @@ export function judgeOrdering(scores: SpecimenScore[]): OrderingVerdict {
   }
 
   // --- 2. LIVE-READER GATE. Before any claim about the data, prove the reader read. ---
-  const wrongField = scores.filter((s) => s.sourceField !== SCORE_FIELD);
+  const wrongField = scores.filter((s) => s.provenance?.field !== SCORE_FIELD);
   if (wrongField.length > 0) {
     return {
       state: "inconclusive",
       reason:
-        `scores were read from ${[...new Set(wrongField.map((s) => s.sourceField))].join(", ")}, ` +
+        `scores carry provenance ${[...new Set(wrongField.map((s) => s.provenance?.field ?? "none"))].join(", ")}, ` +
         `not ${SCORE_FIELD} — reader not proven live, result inadmissible`,
     };
   }

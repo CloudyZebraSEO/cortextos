@@ -42,14 +42,21 @@ export interface RequestManifest {
   readonly createdAt: string;
 }
 
+declare const ObservedBrand: unique symbol;
+
+/** Artifact bytes observed through `observeArtifact`, not a manifest hash echoed by a caller. */
+export interface ObservedArtifact extends ArtifactRef {
+  readonly [ObservedBrand]: true;
+}
+
 /** Written by the CONSUMER process, after reading the request. Never by the producer. */
 export interface Receipt {
   readonly requestId: string;
   /** Who actually read it. Must match the manifest's intended consumer. */
   readonly consumer: string;
   readonly receivedAt: string;
-  /** Hashes as OBSERVED by the consumer — not copied from the manifest. */
-  readonly observedArtifacts: readonly ArtifactRef[];
+  /** Only `observeArtifact` mints these for ordinary callers. */
+  readonly observedArtifacts: readonly ObservedArtifact[];
 }
 
 export interface RequestRecord {
@@ -60,8 +67,20 @@ export interface RequestRecord {
   notificationId: string | null;
 }
 
-export function sha256(content: string): string {
-  return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+export function sha256(content: string | Buffer): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+/**
+ * The only ordinary source path that mints an observed artifact. The caller supplies bytes, not a
+ * hash, so accidentally echoing the producer manifest no longer type-checks. An explicit cast or
+ * forged persisted state can still bypass this compile-time guarantee.
+ */
+export function observeArtifact(
+  path: string,
+  readBytes: (path: string) => string | Buffer,
+): ObservedArtifact {
+  return { path, hash: sha256(readBytes(path)) } as unknown as ObservedArtifact;
 }
 
 export type ReceiptRejection =

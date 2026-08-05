@@ -1,11 +1,22 @@
 import { describe, it, expect } from "vitest";
-import { ReviewQueue, sha256, type Receipt } from "../../../src/skills/evolution/review-queue.js";
+import {
+  ReviewQueue,
+  observeArtifact,
+  sha256,
+  type ArtifactRef,
+  type Receipt,
+} from "../../../src/skills/evolution/review-queue.js";
 
 const T0 = "2026-08-05T13:00:00.000Z";
+const BODY = "# candidate skill\n";
+const readCandidate = (path: string): string => {
+  if (path !== "candidate/SKILL.md") throw new Error(`ENOENT: ${path}`);
+  return BODY;
+};
 
 function seed() {
   const q = new ReviewQueue();
-  const body = "# candidate skill\n";
+  const body = BODY;
   const artifacts = [{ path: "candidate/SKILL.md", hash: sha256(body) }];
   q.enqueue({
     requestId: "req-1",
@@ -22,9 +33,21 @@ const receipt = (over: Partial<Receipt> = {}): Receipt => ({
   requestId: "req-1",
   consumer: "oracle",
   receivedAt: "2026-08-05T13:05:00.000Z",
-  observedArtifacts: [{ path: "candidate/SKILL.md", hash: sha256("# candidate skill\n") }],
+  observedArtifacts: [observeArtifact("candidate/SKILL.md", readCandidate)],
   ...over,
 });
+
+function compileTimeOnlyManifestEchoIsRejected(artifacts: ArtifactRef[]): void {
+  const invalid: Receipt = {
+    requestId: "compile-only",
+    consumer: "oracle",
+    receivedAt: T0,
+    // @ts-expect-error Manifest refs are not consumer observations.
+    observedArtifacts: artifacts,
+  };
+  void invalid;
+}
+void compileTimeOnlyManifestEchoIsRejected;
 
 describe("ReviewQueue — test 7: only a consumer receipt advances state", () => {
   it("a successful send does NOT advance state — the request stays pending", () => {
@@ -82,7 +105,7 @@ describe("ReviewQueue — test 7: only a consumer receipt advances state", () =>
     // consumer-relayed.
     const { q } = seed();
     const res = q.acceptReceipt(
-      receipt({ observedArtifacts: [{ path: "candidate/SKILL.md", hash: sha256("tampered") }] }),
+      receipt({ observedArtifacts: [observeArtifact("candidate/SKILL.md", () => "tampered")] }),
     );
     expect(res.accepted).toBe(false);
     expect(res.rejection).toBe("hash-mismatch");
@@ -117,6 +140,17 @@ describe("ReviewQueue — test 8: lost-notification reconciliation", () => {
       createdAt: T0,
     });
     expect(q.size()).toBe(1);
+  });
+
+  it("throws when the consumer cannot read the artifact", () => {
+    expect(() => observeArtifact("missing/SKILL.md", readCandidate)).toThrow("ENOENT");
+  });
+
+  it("derives the observed hash from bytes rather than a caller-supplied digest", () => {
+    expect(observeArtifact("candidate/SKILL.md", readCandidate)).toMatchObject({
+      path: "candidate/SKILL.md",
+      hash: sha256(BODY),
+    });
   });
 
   it("rejects a reused request id whose immutable manifest differs", () => {

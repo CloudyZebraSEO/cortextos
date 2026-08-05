@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { scoreSkillStructure } from '../../../src/skills/evolution/structural-scorer';
-import { judgeOrdering, type SpecimenName } from '../../../src/skills/evolution/specimen-control';
+import { judgeOrdering, readAggregateScore, type SpecimenName } from '../../../src/skills/evolution/specimen-control';
 
 const fixtureRoot = join(__dirname, '..', '..', 'fixtures', 'skill-specimens');
 const names: SpecimenName[] = ['bad', 'near-miss', 'good'];
@@ -13,7 +13,7 @@ describe('real structural scorer specimen control', () => {
       const content = readFileSync(join(fixtureRoot, specimen, 'SKILL.md'), 'utf8');
       const result = scoreSkillStructure(content);
       expect(result.state).toBe('pass');
-      return { specimen, aggregateScore: result.aggregateScore, sourceField: 'aggregate_score' };
+      return readAggregateScore(specimen, { aggregate_score: result.aggregateScore });
     });
 
     expect(judgeOrdering(scored)).toMatchObject({ state: 'pass' });

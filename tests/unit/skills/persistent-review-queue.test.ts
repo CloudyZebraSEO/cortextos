@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PersistentReviewQueue } from '../../../src/skills/evolution/persistent-review-queue';
-import { sha256 } from '../../../src/skills/evolution/review-queue';
+import { observeArtifact, sha256 } from '../../../src/skills/evolution/review-queue';
 
 const dirs: string[] = [];
 function tempDir(prefix = 'review-queue-'): string {
@@ -22,6 +22,10 @@ function manifest() {
     artifacts: [{ path: 'candidate/SKILL.md', hash: sha256('candidate') }],
     createdAt: '2026-08-05T14:00:00.000Z',
   };
+}
+
+function observedCandidate() {
+  return [observeArtifact('candidate/SKILL.md', () => 'candidate')];
 }
 
 describe('persistent review queue', () => {
@@ -46,7 +50,7 @@ describe('persistent review queue', () => {
     expect(first.acceptConsumerReceipt({
       requestId: 'req-1', consumer: 'atlas',
       receivedAt: '2026-08-05T14:05:00.000Z',
-      observedArtifacts: manifest().artifacts,
+      observedArtifacts: observedCandidate(),
     }).accepted).toBe(true);
 
     const restarted = new PersistentReviewQueue(stateDir);
@@ -54,7 +58,7 @@ describe('persistent review queue', () => {
     expect(restarted.pending()).toEqual([]);
     expect(restarted.acceptConsumerReceipt({
       requestId: 'req-1', consumer: 'atlas',
-      receivedAt: '2026-08-05T14:06:00.000Z', observedArtifacts: manifest().artifacts,
+      receivedAt: '2026-08-05T14:06:00.000Z', observedArtifacts: observedCandidate(),
     })).toMatchObject({ accepted: false, rejection: 'already-receipted' });
   });
 
@@ -75,6 +79,22 @@ describe('persistent review queue', () => {
     writeFileSync(join(stateDir, 'requests', 'req-1', 'manifest.json'), '{broken}\n');
 
     expect(() => new PersistentReviewQueue(stateDir)).toThrow('REVIEW_QUEUE_STATE_UNAVAILABLE');
+  });
+
+  it('fails loudly when a persisted receipt cannot be revalidated after restart', () => {
+    const stateDir = tempDir();
+    const queue = new PersistentReviewQueue(stateDir);
+    queue.enqueue(manifest());
+    expect(queue.acceptConsumerReceipt({
+      requestId: 'req-1', consumer: 'atlas', receivedAt: '2026-08-05T14:05:00.000Z',
+      observedArtifacts: observedCandidate(),
+    }).accepted).toBe(true);
+    const receiptPath = join(stateDir, 'requests', 'req-1', 'receipt.json');
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    receipt.observedArtifacts[0].hash = 'not-a-sha256';
+    writeFileSync(receiptPath, JSON.stringify(receipt));
+
+    expect(() => new PersistentReviewQueue(stateDir)).toThrow('invalid receipt shape');
   });
 
   it('never resolves persistence through ambient CTX_ROOT', () => {

@@ -4,6 +4,8 @@ import { atomicWriteSync, ensureDir } from '../../utils/atomic.js';
 import {
   ReviewQueue,
   type AcceptResult,
+  type ArtifactRef,
+  type ObservedArtifact,
   type Receipt,
   type RequestManifest,
   type RequestRecord,
@@ -13,6 +15,13 @@ import {
 interface ProducerStatus {
   stage: RequestStage;
   notificationId: string | null;
+}
+
+interface PersistedReceipt {
+  requestId: string;
+  consumer: string;
+  receivedAt: string;
+  observedArtifacts: ArtifactRef[];
 }
 function assertRequestId(requestId: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(requestId)) {
@@ -28,6 +37,28 @@ function parseJson<T>(path: string): T {
       `REVIEW_QUEUE_STATE_UNAVAILABLE: ${path}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+/**
+ * Trusted rehydration boundary for a receipt previously written by `acceptConsumerReceipt`.
+ * Brands are compile-time only and do not survive JSON. Shape and digest syntax are revalidated
+ * here before re-branding; this does not prove a human did not forge the durable file.
+ */
+function parsePersistedReceipt(path: string): Receipt {
+  const raw = parseJson<PersistedReceipt>(path);
+  const valid = typeof raw?.requestId === 'string'
+    && typeof raw.consumer === 'string'
+    && typeof raw.receivedAt === 'string'
+    && Array.isArray(raw.observedArtifacts)
+    && raw.observedArtifacts.every(artifact =>
+      typeof artifact?.path === 'string' && /^[a-f0-9]{64}$/i.test(artifact?.hash));
+  if (!valid) throw new Error(`REVIEW_QUEUE_STATE_UNAVAILABLE: invalid receipt shape in ${path}`);
+  return {
+    requestId: raw.requestId,
+    consumer: raw.consumer,
+    receivedAt: raw.receivedAt,
+    observedArtifacts: raw.observedArtifacts as ObservedArtifact[],
+  };
 }
 
 export class PersistentReviewQueue {
@@ -75,7 +106,7 @@ export class PersistentReviewQueue {
       }
       const receiptPath = join(dir, 'receipt.json');
       if (existsSync(receiptPath)) {
-        const accepted = this.queue.acceptReceipt(parseJson<Receipt>(receiptPath));
+        const accepted = this.queue.acceptReceipt(parsePersistedReceipt(receiptPath));
         if (!accepted.accepted) {
           throw new Error(
             `REVIEW_QUEUE_STATE_UNAVAILABLE: invalid receipt for ${entry.name}: ${accepted.rejection}`,
