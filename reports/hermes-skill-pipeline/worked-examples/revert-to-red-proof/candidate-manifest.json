@@ -1,0 +1,27 @@
+{
+  "state": "pass",
+  "code": "CANDIDATE_MATERIALIZED",
+  "baseline_hash": "f2bef9742bb9596dc780d7bfc9f78d3ee401c314ea3720bfa31a04e7cc4f22c5",
+  "candidate_hash": "1880f0b5d00e2d6acc8b8522881e599fabfaca61558aa4b2108b08a51b04aa90",
+  "baseline_path": "baseline/SKILL.md",
+  "candidate_path": "candidate/SKILL.md",
+  "diff_path": "candidate.diff",
+  "validation": {
+    "state": "pass",
+    "code": "EXTERNAL_VALIDATION_PASSED",
+    "exitCode": 0,
+    "output": "Skill is valid!"
+  },
+  "transformation": {
+    "state": "pass",
+    "code": "FRONTMATTER_NORMALIZED",
+    "movedKeys": [
+      "created",
+      "created_by",
+      "trigger",
+      "source_task_id",
+      "version",
+      "status"
+    ]
+  }
+}

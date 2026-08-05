@@ -5,8 +5,10 @@ import {
   collectJsonlRecords,
   commitRunAndCursor,
   evaluateSkillScoreRun,
+  evaluateValidationTransition,
   extractSkillEvidence,
   materializeCandidate,
+  normalizeSkillFrontmatter,
   runExternalSkillValidator,
   validateSkillFile,
 } from '../skills/evolution/index.js';
@@ -154,3 +156,74 @@ skillEvolutionCommand
     setFailureExit(result.state);
   });
 
+skillEvolutionCommand
+  .command('normalize-frontmatter')
+  .description('Create an isolated candidate that migrates legacy root keys under metadata')
+  .requiredOption('--source <path>', 'Legacy baseline SKILL.md')
+  .requiredOption('--workspace <path>', 'Atomic candidate workspace')
+  .requiredOption('--validator <path>', 'skill-creator quick_validate.py path')
+  .option('--python <path>', 'Python executable', 'python')
+  .action((options: { source: string; workspace: string; validator: string; python: string }) => {
+    let baseline: string;
+    try {
+      baseline = readFileSync(options.source, 'utf8');
+    } catch (error) {
+      const result = {
+        state: 'unavailable', code: 'CANDIDATE_SOURCE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      };
+      printResult(result);
+      process.exitCode = 1;
+      return;
+    }
+    const normalization = normalizeSkillFrontmatter(baseline);
+    if (normalization.state !== 'pass' || normalization.candidateContent === undefined) {
+      printResult({ ...normalization, normalization });
+      process.exitCode = 1;
+      return;
+    }
+    const normalizationSummary = {
+      state: normalization.state,
+      code: normalization.code,
+      reason: normalization.reason,
+      movedKeys: normalization.movedKeys,
+    };
+    const result = materializeCandidate({
+      sourcePath: options.source,
+      candidateContent: normalization.candidateContent,
+      workspaceDir: options.workspace,
+      transformation: normalizationSummary,
+      validator: candidatePath => {
+        const local = validateSkillFile(candidatePath);
+        if (local.state !== 'pass') return local;
+        return runExternalSkillValidator({
+          pythonExecutable: options.python,
+          validatorScript: options.validator,
+          skillDir: dirname(candidatePath),
+          timeoutMs: 30_000,
+        });
+      },
+    });
+    printResult({ ...result, normalization: normalizationSummary });
+    setFailureExit(result.state);
+  });
+
+skillEvolutionCommand
+  .command('evaluate-validation')
+  .description('Compare baseline and candidate through the same real structural validator')
+  .requiredOption('--workspace <path>', 'Candidate workspace containing baseline/ and candidate/')
+  .requiredOption('--validator <path>', 'skill-creator quick_validate.py path')
+  .option('--python <path>', 'Python executable', 'python')
+  .action((options: { workspace: string; validator: string; python: string }) => {
+    const result = evaluateValidationTransition({
+      workspaceDir: options.workspace,
+      validator: skillDir => runExternalSkillValidator({
+        pythonExecutable: options.python,
+        validatorScript: options.validator,
+        skillDir,
+        timeoutMs: 30_000,
+      }),
+    });
+    printResult(result);
+    setFailureExit(result.state);
+  });

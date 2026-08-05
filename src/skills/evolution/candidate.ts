@@ -7,6 +7,76 @@ import type { GateResult } from './types.js';
 
 export type CandidateValidation = GateResult;
 
+const CURRENT_FRONTMATTER_KEYS = new Set([
+  'name', 'description', 'license', 'allowed-tools', 'metadata',
+]);
+
+export type NormalizeSkillFrontmatterResult = GateResult & {
+  candidateContent?: string;
+  movedKeys: string[];
+};
+
+export function normalizeSkillFrontmatter(content: string): NormalizeSkillFrontmatterResult {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/);
+  if (!match) {
+    return {
+      state: 'fail', code: 'MISSING_FRONTMATTER', movedKeys: [],
+      reason: 'SKILL.md frontmatter is absent or malformed.',
+    };
+  }
+  const rawFrontmatterLines = match[1].split(/\r?\n/);
+  const visibleRootKeys = rawFrontmatterLines
+    .filter(raw => !/^\s/.test(raw) && raw.includes(':'))
+    .map(raw => raw.slice(0, raw.indexOf(':')).trim());
+  const visibleLegacyKeys = visibleRootKeys.filter(key => !CURRENT_FRONTMATTER_KEYS.has(key));
+  if (visibleRootKeys.includes('metadata') && visibleLegacyKeys.length > 0) {
+    return {
+      state: 'inconclusive', code: 'EXISTING_METADATA_REQUIRES_YAML_PARSER',
+      movedKeys: visibleLegacyKeys,
+      reason: 'Existing metadata must be parsed as YAML before legacy keys can be merged.',
+    };
+  }
+  const rootLines: Array<{ key: string; raw: string }> = [];
+  for (const raw of rawFrontmatterLines) {
+    if (/^\s/.test(raw) || !raw.includes(':')) {
+      return {
+        state: 'inconclusive', code: 'COMPLEX_FRONTMATTER_REQUIRES_YAML_PARSER',
+        movedKeys: [], reason: `Cannot safely normalize complex frontmatter line: ${raw}`,
+      };
+    }
+    const key = raw.slice(0, raw.indexOf(':')).trim();
+    if (!key) {
+      return {
+        state: 'inconclusive', code: 'COMPLEX_FRONTMATTER_REQUIRES_YAML_PARSER',
+        movedKeys: [], reason: 'Cannot safely normalize an empty frontmatter key.',
+      };
+    }
+    rootLines.push({ key, raw });
+  }
+
+  const legacy = rootLines.filter(line => !CURRENT_FRONTMATTER_KEYS.has(line.key));
+  if (legacy.length === 0) {
+    return {
+      state: 'fail', code: 'FRONTMATTER_ALREADY_CURRENT', movedKeys: [],
+      reason: 'No legacy root frontmatter keys require migration.',
+    };
+  }
+  const retained = rootLines.filter(line => CURRENT_FRONTMATTER_KEYS.has(line.key));
+  const metadata = legacy.map(line => `  ${line.raw}`);
+  const body = content.slice(match[0].length);
+  const candidateContent = [
+    '---',
+    ...retained.map(line => line.raw),
+    'metadata:',
+    ...metadata,
+    `---${match[2]}${body}`,
+  ].join('\n');
+  return {
+    state: 'pass', code: 'FRONTMATTER_NORMALIZED',
+    movedKeys: legacy.map(line => line.key), candidateContent,
+  };
+}
+
 export interface ExternalSkillValidatorOptions {
   pythonExecutable: string;
   validatorScript: string;
@@ -64,6 +134,7 @@ export interface MaterializeCandidateOptions {
   candidateContent: string;
   workspaceDir: string;
   validator: (path: string) => CandidateValidation;
+  transformation?: unknown;
 }
 
 function sha256(content: string): string {
@@ -72,6 +143,57 @@ function sha256(content: string): string {
 
 function writeTextPreservingTerminalNewline(path: string, content: string): void {
   atomicWriteSync(path, content.endsWith('\n') ? content.slice(0, -1) : content);
+}
+
+function unifiedDiff(baseline: string, candidate: string): string {
+  const before = baseline.replace(/\n$/, '').split('\n');
+  const after = candidate.replace(/\n$/, '').split('\n');
+  const output = [
+    '--- baseline/SKILL.md',
+    '+++ candidate/SKILL.md',
+    `@@ -1,${before.length} +1,${after.length} @@`,
+  ];
+  if (before.length * after.length > 1_000_000) {
+    output.push(...before.map(line => `-${line}`), ...after.map(line => `+${line}`));
+    return `${output.join('\n')}\n`;
+  }
+  const lengths = Array.from({ length: before.length + 1 }, () =>
+    new Uint32Array(after.length + 1));
+  for (let left = before.length - 1; left >= 0; left -= 1) {
+    for (let right = after.length - 1; right >= 0; right -= 1) {
+      lengths[left][right] = before[left] === after[right]
+        ? lengths[left + 1][right + 1] + 1
+        : Math.max(lengths[left + 1][right], lengths[left][right + 1]);
+    }
+  }
+  let left = 0;
+  let right = 0;
+  while (left < before.length && right < after.length) {
+    if (before[left] === after[right]) {
+      output.push(` ${before[left]}`);
+      left += 1;
+      right += 1;
+    } else if (lengths[left + 1][right] >= lengths[left][right + 1]) {
+      output.push(`-${before[left]}`);
+      left += 1;
+    } else {
+      output.push(`+${after[right]}`);
+      right += 1;
+    }
+  }
+  while (left < before.length) output.push(`-${before[left++]}`);
+  while (right < after.length) output.push(`+${after[right++]}`);
+  return `${output.join('\n')}\n`;
+}
+
+function writeCandidateManifest(
+  workspaceDir: string,
+  manifest: Record<string, unknown>,
+): void {
+  atomicWriteSync(
+    join(workspaceDir, 'candidate-manifest.json'),
+    JSON.stringify(manifest, null, 2),
+  );
 }
 
 export function validateSkillFile(path: string): CandidateValidation {
@@ -120,17 +242,89 @@ export function materializeCandidate(options: MaterializeCandidateOptions): Gate
   const candidatePath = join(options.workspaceDir, 'candidate', 'SKILL.md');
   writeTextPreservingTerminalNewline(baselinePath, baseline);
   writeTextPreservingTerminalNewline(candidatePath, options.candidateContent);
+  writeTextPreservingTerminalNewline(
+    join(options.workspaceDir, 'candidate.diff'),
+    unifiedDiff(baseline, options.candidateContent),
+  );
   const validation = options.validator(candidatePath);
   if (validation.state !== 'pass') {
-    return {
+    const result = {
       state: validation.state, code: validation.state === 'fail' ? 'INVALID_CANDIDATE' : validation.code,
       reason: validation.reason, baselineHash, candidateHash, validation,
-    };
+    } as const;
+    writeCandidateManifest(options.workspaceDir, {
+      state: result.state, code: result.code,
+      baseline_hash: baselineHash, candidate_hash: candidateHash,
+      baseline_path: 'baseline/SKILL.md', candidate_path: 'candidate/SKILL.md',
+      diff_path: 'candidate.diff', validation,
+      transformation: options.transformation,
+    });
+    return result;
   }
 
-  return {
+  const result = {
     state: 'pass', code: 'CANDIDATE_MATERIALIZED', baselineHash, candidateHash, validation,
-  };
+  } as const;
+  writeCandidateManifest(options.workspaceDir, {
+    state: result.state, code: result.code,
+    baseline_hash: baselineHash, candidate_hash: candidateHash,
+    baseline_path: 'baseline/SKILL.md', candidate_path: 'candidate/SKILL.md',
+    diff_path: 'candidate.diff', validation,
+    transformation: options.transformation,
+  });
+  return result;
+}
+
+export interface EvaluateValidationTransitionOptions {
+  workspaceDir: string;
+  validator: (skillDir: string) => CandidateValidation;
+}
+
+export type ValidationTransitionResult = GateResult & {
+  baseline: CandidateValidation;
+  candidate: CandidateValidation;
+  sourceRevertRed: boolean;
+};
+
+export function evaluateValidationTransition(
+  options: EvaluateValidationTransitionOptions,
+): ValidationTransitionResult {
+  const baseline = options.validator(join(options.workspaceDir, 'baseline'));
+  const candidate = options.validator(join(options.workspaceDir, 'candidate'));
+  let result: ValidationTransitionResult;
+  if (baseline.state === 'unavailable' || candidate.state === 'unavailable') {
+    result = {
+      state: 'unavailable', code: 'VALIDATION_TRANSITION_UNAVAILABLE',
+      reason: `baseline=${baseline.code}; candidate=${candidate.code}`,
+      baseline, candidate, sourceRevertRed: false,
+    };
+  } else if (candidate.state !== 'pass') {
+    result = {
+      state: 'fail', code: 'CANDIDATE_VALIDATION_FAILED',
+      reason: candidate.reason ?? candidate.code,
+      baseline, candidate, sourceRevertRed: false,
+    };
+  } else if (baseline.state === 'fail') {
+    result = {
+      state: 'pass', code: 'VALIDATION_IMPROVED',
+      baseline, candidate, sourceRevertRed: true,
+    };
+  } else {
+    result = {
+      state: 'inconclusive', code: 'NO_VALIDATION_DELTA',
+      reason: 'Both baseline and candidate pass the structural validator.',
+      baseline, candidate, sourceRevertRed: false,
+    };
+  }
+  atomicWriteSync(join(options.workspaceDir, 'evaluation.json'), JSON.stringify({
+    state: result.state,
+    code: result.code,
+    reason: result.reason,
+    source_revert_red: result.sourceRevertRed,
+    baseline,
+    candidate,
+  }, null, 2));
+  return result;
 }
 
 export interface CommitRunAndCursorOptions {

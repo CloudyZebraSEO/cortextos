@@ -5,6 +5,8 @@ export {
   commitRunAndCursor,
   validateSkillFile,
   runExternalSkillValidator,
+  normalizeSkillFrontmatter,
+  evaluateValidationTransition,
 } from './candidate.js';
 export { normalizeTranscript, collectJsonlRecords } from './transcript.js';
 export { evaluateCandidate, evaluatePairedShift, runVersionedEvaluator } from './evaluator.js';

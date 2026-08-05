@@ -6,6 +6,7 @@ import {
   commitRunAndCursor,
   validateSkillFile,
   runExternalSkillValidator,
+  normalizeSkillFrontmatter,
 } from '../../../src/skills/evolution';
 import {
   existsSync,
@@ -139,6 +140,14 @@ describe('skill evolution candidate workspace', () => {
     expect(readFileSync(join(workspace, 'baseline', 'SKILL.md'), 'utf8')).toBe(baseline);
     expect(readFileSync(join(workspace, 'candidate', 'SKILL.md'), 'utf8')).toBe(candidate);
     expect(result.baselineHash).not.toBe(result.candidateHash);
+    expect(readFileSync(join(workspace, 'candidate.diff'), 'utf8')).toContain('-description: Baseline skill');
+    expect(readFileSync(join(workspace, 'candidate.diff'), 'utf8')).toContain('+description: Improved skill');
+    expect(JSON.parse(readFileSync(join(workspace, 'candidate-manifest.json'), 'utf8')))
+      .toMatchObject({
+        state: 'pass', code: 'CANDIDATE_MATERIALIZED',
+        baseline_hash: result.baselineHash, candidate_hash: result.candidateHash,
+        validation: { state: 'pass', code: 'VALID_SKILL' },
+      });
   });
 
   it('rejects an invalid candidate through the real skill validator', () => {
@@ -155,6 +164,11 @@ describe('skill evolution candidate workspace', () => {
 
     expect(result).toMatchObject({ state: 'fail', code: 'INVALID_CANDIDATE' });
     expect(result.validation).toMatchObject({ state: 'fail', code: 'MISSING_FRONTMATTER' });
+    expect(JSON.parse(readFileSync(join(root, 'workspace', 'candidate-manifest.json'), 'utf8')))
+      .toMatchObject({
+        state: 'fail', code: 'INVALID_CANDIDATE',
+        validation: { state: 'fail', code: 'MISSING_FRONTMATTER' },
+      });
   });
 
   it('invokes the shipped skill-creator validator and preserves its rejection reason', () => {
@@ -191,6 +205,33 @@ describe('skill evolution candidate workspace', () => {
       sourcePath: source, candidateContent: baseline, workspaceDir: join(root, 'workspace'),
       validator: validateSkillFile,
     })).toMatchObject({ state: 'fail', code: 'MATERIALIZATION_UNCHANGED' });
+  });
+
+  it('creates a current-standard candidate by moving legacy root keys under metadata', () => {
+    const legacy = `---\nname: example\ndescription: Example skill\ncreated: 2026-07-18\ncreated_by: auto\ntrigger: "Use for examples"\nstatus: draft\n---\n\n# Example\n`;
+    const result = normalizeSkillFrontmatter(legacy);
+
+    expect(result).toMatchObject({
+      state: 'pass', code: 'FRONTMATTER_NORMALIZED',
+      movedKeys: ['created', 'created_by', 'trigger', 'status'],
+    });
+    expect(result.candidateContent).toContain(
+      'metadata:\n  created: 2026-07-18\n  created_by: auto\n  trigger: "Use for examples"\n  status: draft',
+    );
+    expect(result.candidateContent).toContain('\n---\n\n# Example\n');
+  });
+
+  it('does not fabricate a change for already-current frontmatter', () => {
+    expect(normalizeSkillFrontmatter(baseline)).toMatchObject({
+      state: 'fail', code: 'FRONTMATTER_ALREADY_CURRENT', movedKeys: [],
+    });
+  });
+
+  it('returns INCONCLUSIVE instead of rewriting an existing metadata structure', () => {
+    const existing = `---\nname: example\ndescription: Example\nmetadata:\n  owner: codex\nlegacy: value\n---\n`;
+    expect(normalizeSkillFrontmatter(existing)).toMatchObject({
+      state: 'inconclusive', code: 'EXISTING_METADATA_REQUIRES_YAML_PARSER',
+    });
   });
 });
 

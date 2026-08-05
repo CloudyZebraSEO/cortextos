@@ -1,0 +1,18 @@
+{
+  "state": "pass",
+  "code": "VALIDATION_IMPROVED",
+  "source_revert_red": true,
+  "baseline": {
+    "state": "fail",
+    "code": "EXTERNAL_VALIDATION_FAILED",
+    "exitCode": 1,
+    "output": "Unexpected key(s) in SKILL.md frontmatter: created, created_by, source_task_id, status, trigger, version. Allowed properties are: allowed-tools, description, license, metadata, name",
+    "reason": "Unexpected key(s) in SKILL.md frontmatter: created, created_by, source_task_id, status, trigger, version. Allowed properties are: allowed-tools, description, license, metadata, name"
+  },
+  "candidate": {
+    "state": "pass",
+    "code": "EXTERNAL_VALIDATION_PASSED",
+    "exitCode": 0,
+    "output": "Skill is valid!"
+  }
+}

@@ -91,4 +91,42 @@ describe('skill evolution real CLI boundary', () => {
       validation: { state: 'pass', code: 'EXTERNAL_VALIDATION_PASSED' },
     });
   });
+
+  it('normalizes legacy frontmatter into an isolated validated candidate', () => {
+    const root = tempDir();
+    const source = join(root, 'SKILL.md');
+    const workspace = join(root, 'workspace');
+    const validator = join(
+      homedir(), '.codex', 'skills', '.system', 'skill-creator', 'scripts', 'quick_validate.py',
+    );
+    writeFileSync(source, `---\nname: legacy-skill\ndescription: Legacy\ncreated: 2026-07-18\nstatus: draft\n---\n\n# Legacy\n`);
+
+    const result = runCli([
+      'normalize-frontmatter', '--source', source,
+      '--workspace', workspace, '--validator', validator,
+    ]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      state: 'pass', code: 'CANDIDATE_MATERIALIZED',
+      normalization: { state: 'pass', movedKeys: ['created', 'status'] },
+      validation: { state: 'pass', code: 'EXTERNAL_VALIDATION_PASSED' },
+    });
+    expect(JSON.parse(readFileSync(join(workspace, 'candidate-manifest.json'), 'utf8')))
+      .toMatchObject({ transformation: { movedKeys: ['created', 'status'] } });
+    expect(readFileSync(join(workspace, 'candidate-manifest.json'), 'utf8'))
+      .not.toContain('candidateContent');
+
+    const evaluation = runCli([
+      'evaluate-validation', '--workspace', workspace, '--validator', validator,
+    ]);
+    expect(evaluation.status, evaluation.stderr).toBe(0);
+    expect(JSON.parse(evaluation.stdout)).toMatchObject({
+      state: 'pass', code: 'VALIDATION_IMPROVED', sourceRevertRed: true,
+      baseline: { state: 'fail', code: 'EXTERNAL_VALIDATION_FAILED' },
+      candidate: { state: 'pass', code: 'EXTERNAL_VALIDATION_PASSED' },
+    });
+    expect(JSON.parse(readFileSync(join(workspace, 'evaluation.json'), 'utf8')))
+      .toMatchObject({ state: 'pass', source_revert_red: true });
+  });
 });
