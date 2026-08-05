@@ -57,6 +57,8 @@ Complete the following in order. Do not skip steps.
 8. Check today's memory file (`memory/$(date -u +%Y-%m-%d).md`) for any in-progress work
 9. If resuming a task, query the knowledge base: `cortextos bus kb-query "<task topic>" --org $CTX_ORG`
 10. Check inbox: `cortextos bus check-inbox`
+
+ **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Returns when non-consuming `peekInbox` ships.**
 11. Update heartbeat: `cortextos bus update-heartbeat "online"`
 12. Log session start: `cortextos bus log-event action session_start info --meta '{"agent":"'$CTX_AGENT_NAME'"}'`
 13. Write session start entry to daily memory (see Memory Protocol below)
