@@ -33,6 +33,7 @@ export interface StructuralControlArtifact {
     hash: string;
     metrics: ReturnType<typeof measure>;
     score: ReturnType<typeof scoreSkillStructure>;
+    score_provenance: { field: string };
   }>;
   limitation: string;
 }
@@ -61,10 +62,11 @@ export function runStructuralSpecimenControl(options: {
   });
   const lengthControl = assertLengthInversion(contents);
   const unreadable = specimens.filter(item => item.score.state !== 'pass');
+  const scoreRows = specimens.map(item => readAggregateScore(item.specimen, {
+    aggregate_score: item.score.aggregateScore,
+  }));
   const ordering = unreadable.length === 0
-    ? judgeOrdering(specimens.map(item => readAggregateScore(item.specimen, {
-        aggregate_score: item.score.aggregateScore,
-      })))
+    ? judgeOrdering(scoreRows)
     : null;
 
   let state: GateState;
@@ -89,7 +91,10 @@ export function runStructuralSpecimenControl(options: {
     fixture_root: fixtureRoot,
     length_control: lengthControl,
     ordering,
-    specimens,
+    specimens: specimens.map((item, index) => ({
+      ...item,
+      score_provenance: { field: scoreRows[index].provenance.field },
+    })),
     limitation:
       'This establishes ordinal behaviour on three constructed specimens only; it does not establish absolute calibration or general semantic quality.',
   };

@@ -32,10 +32,14 @@ describe('durable structural specimen control', () => {
     expect(totals[0]).toBeLessThan(totals[1] as number);
     expect(totals[1]).toBeLessThan(totals[2] as number);
     expect(new Set(totals).size).toBe(3);
+    expect(result.specimens.map(item => item.score_provenance.field))
+      .toEqual(['aggregate_score', 'aggregate_score', 'aggregate_score']);
     expect(result.specimens[0].metrics.bytes).toBeGreaterThan(result.specimens[2].metrics.bytes);
     expect(result.limitation).toContain('does not establish absolute calibration');
 
     const persisted = JSON.parse(readFileSync(artifactPath, 'utf8'));
     expect(persisted).toEqual(result);
+    expect(persisted.specimens.every((item: any) => item.score_provenance.field === 'aggregate_score'))
+      .toBe(true);
   });
 });
