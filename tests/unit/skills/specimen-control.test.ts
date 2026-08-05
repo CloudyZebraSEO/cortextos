@@ -5,10 +5,10 @@ import {
   judgeOrdering,
   assertLengthInversion,
   measure,
+  readAggregateScore,
   SPECIMEN_ORDER,
   SCORE_FIELD,
   type SpecimenName,
-  type SpecimenScore,
 } from "../../../src/skills/evolution/specimen-control.js";
 
 const FIXTURE_DIR = path.resolve(__dirname, "../../fixtures/skill-specimens");
@@ -21,11 +21,16 @@ function readSpecimens(): Record<SpecimenName, string> {
   return out;
 }
 
-const score = (specimen: SpecimenName, aggregateScore: number | null, sourceField = SCORE_FIELD): SpecimenScore => ({
-  specimen,
-  aggregateScore,
-  sourceField,
-});
+/**
+ * Every score goes through the sanctioned reader — there is no other way to build one, which is
+ * the point of oracle's finding 1. `null` is expressed as a row that simply lacks the field,
+ * because that is how it actually arrives in the wild.
+ */
+const score = (specimen: SpecimenName, value: number | null) =>
+  readAggregateScore(specimen, value === null ? {} : { [SCORE_FIELD]: value });
+
+/** A row shaped like the real 341-run corpus read through the WRONG field name. */
+const rowUnderWrongField = (value: number) => ({ total: value, score: value });
 
 // ---------------------------------------------------------------------------
 // The fixtures are an instrument. These tests guard the instrument itself.
@@ -131,27 +136,53 @@ describe("judgeOrdering — four-state gate", () => {
     expect(v.reason).toContain("never a zero");
   });
 
-  it("🔴 returns INCONCLUSIVE when scores came from the WRONG FIELD, even if they look fine", () => {
-    // The exact false negative that produced "zero differences across 341 runs": reading `total`
-    // or `score` yields null everywhere and null === null looks like unanimity. Plausible-looking
-    // numbers from an unverified field must not be admissible either.
+  it("🔴 rows carrying only `total`/`score` read as null and return INCONCLUSIVE", () => {
+    // The exact false negative behind "zero differences across 341 runs". The rows below hold
+    // perfectly good numbers — under the WRONG field names. The reader must not find them.
+    // Previously this depended on the caller honestly LABELLING its read; now it depends on the
+    // read itself, which is oracle's finding 1.
     const v = judgeOrdering([
-      score("bad", 20, "total"),
-      score("near-miss", 35, "total"),
-      score("good", 47, "total"),
+      readAggregateScore("bad", rowUnderWrongField(20)),
+      readAggregateScore("near-miss", rowUnderWrongField(35)),
+      readAggregateScore("good", rowUnderWrongField(47)),
     ]);
     expect(v.state).toBe("inconclusive");
-    expect(v.reason).toContain(SCORE_FIELD);
-    expect(v.reason).toContain("inadmissible");
+    expect(v.reason).toContain("never a zero");
+  });
+
+  it("🔴 a wrong-field read is NEVER coerced to 0 — nulls, not zeros", () => {
+    // If it coerced, all three would be 0, identical, and report a confident
+    // "NON_DISCRIMINATING_RUN — reader proven live" over data it never read.
+    for (const s of [
+      readAggregateScore("bad", rowUnderWrongField(20)),
+      readAggregateScore("good", rowUnderWrongField(47)),
+    ]) {
+      expect(s.aggregateScore).toBeNull();
+      expect(s.aggregateScore).not.toBe(0);
+    }
+  });
+
+  it("rejects non-finite and stringified scores rather than passing them through", () => {
+    expect(readAggregateScore("bad", { [SCORE_FIELD]: NaN }).aggregateScore).toBeNull();
+    expect(readAggregateScore("bad", { [SCORE_FIELD]: Infinity }).aggregateScore).toBeNull();
+    // A numeric string means something upstream stringified the row. Coercing would hide that.
+    expect(readAggregateScore("bad", { [SCORE_FIELD]: "42" }).aggregateScore).toBeNull();
+  });
+
+  it("provenance is minted by the reader and always names the canonical field", () => {
+    const s = readAggregateScore("bad", { [SCORE_FIELD]: 20 });
+    expect(s.provenance.field).toBe(SCORE_FIELD);
+    // There is no exported way to construct a ScoreProvenance by hand — the brand is private to
+    // the module, so a caller cannot assert a read it did not perform without an explicit cast.
   });
 
   it("checks reader liveness BEFORE ruling on the data", () => {
-    // Ordering is wrong AND the field is wrong. The reader problem must win, because a verdict
-    // about data you cannot prove you read is not a verdict.
+    // Ordering is inverted AND the data is unreadable. The reader problem must win, because a
+    // verdict about data you cannot prove you read is not a verdict.
     const v = judgeOrdering([
-      score("bad", 47, "score"),
-      score("near-miss", 35, "score"),
-      score("good", 20, "score"),
+      readAggregateScore("bad", rowUnderWrongField(47)),
+      readAggregateScore("near-miss", rowUnderWrongField(35)),
+      readAggregateScore("good", rowUnderWrongField(20)),
     ]);
     expect(v.state).toBe("inconclusive");
     expect(v.state).not.toBe("fail");

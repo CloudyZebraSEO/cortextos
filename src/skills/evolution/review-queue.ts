@@ -42,14 +42,34 @@ export interface RequestManifest {
   readonly createdAt: string;
 }
 
+declare const ObservedBrand: unique symbol;
+
+/**
+ * An artifact hash the consumer produced by READING BYTES — mintable only by `observeArtifact`.
+ *
+ * 🔴 Branded because of oracle's finding: comparing hash VALUES cannot distinguish an
+ * independently-observed hash from one copied verbatim out of the manifest. A consumer that never
+ * opened the artifact could pass `observedArtifacts: manifest.artifacts` and be accepted. The
+ * docstring claimed the strong property (consumer-AUTHORED) while the code shipped the weak one
+ * (hash-not-tampered) — the same derived-layer-asserts-its-source failure this project exists to
+ * remove, committed inside the module that removes it.
+ *
+ * A value check cannot be made strong, because a correct echo and a correct observation are
+ * numerically identical BY CONSTRUCTION. So the fix is not a better comparison — it is making the
+ * un-read path unrepresentable.
+ */
+export interface ObservedArtifact extends ArtifactRef {
+  readonly [ObservedBrand]: true;
+}
+
 /** Written by the CONSUMER process, after reading the request. Never by the producer. */
 export interface Receipt {
   readonly requestId: string;
   /** Who actually read it. Must match the manifest's intended consumer. */
   readonly consumer: string;
   readonly receivedAt: string;
-  /** Hashes as OBSERVED by the consumer — not copied from the manifest. */
-  readonly observedArtifacts: readonly ArtifactRef[];
+  /** Only `observeArtifact` can mint these — a manifest ref will not type-check here. */
+  readonly observedArtifacts: readonly ObservedArtifact[];
 }
 
 export interface RequestRecord {
@@ -62,6 +82,25 @@ export interface RequestRecord {
 
 export function sha256(content: string): string {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+/**
+ * THE ONLY PATH THAT MINTS AN ObservedArtifact. Reads the bytes off disk and hashes them.
+ *
+ * `readBytes` is injected so tests can drive it without a filesystem — but note what is NOT
+ * injectable: the caller cannot supply a hash. It must come out of content this function read.
+ * That is the whole guarantee.
+ *
+ * Throws if the artifact cannot be read. A consumer that cannot open the artifact has not received
+ * it, and must not be able to produce a receipt saying otherwise.
+ */
+export function observeArtifact(
+  path: string,
+  readBytes: (p: string) => string,
+): ObservedArtifact {
+  const content = readBytes(path); // throws if absent — deliberately not caught
+  // Brand is compile-time only (`declare const` emits nothing), so no key is set at runtime.
+  return { path, hash: sha256(content) } as unknown as ObservedArtifact;
 }
 
 export type ReceiptRejection =

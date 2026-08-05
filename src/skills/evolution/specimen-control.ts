@@ -30,6 +30,25 @@ export type SpecimenName = (typeof SPECIMEN_ORDER)[number];
  */
 export type GateState = "pass" | "fail" | "unavailable" | "inconclusive";
 
+declare const ProvenanceBrand: unique symbol;
+
+/**
+ * Proof of WHICH field a score was read from — mintable ONLY by `readAggregateScore`.
+ *
+ * 🔴 This is branded rather than a plain string because of oracle's finding: a caller-supplied
+ * label is a PROXY for the read, not the read itself. A mislabeled bad read — a copy-paste, or a
+ * silent `?? 0` fallback — would sail through a string check and let `judgeOrdering` announce
+ * "the reader is proven live" over dead data. That is a WRONG VERDICT WEARING A CITATION, which
+ * is strictly worse than the four-state collapse, because the citation suppresses the next check.
+ *
+ * The brand makes the label impossible to divorce from the read: only the sanctioned reader can
+ * produce one, so provenance cannot be asserted by anyone who did not actually do the reading.
+ */
+export interface ScoreProvenance {
+  readonly field: string;
+  readonly [ProvenanceBrand]: true;
+}
+
 export interface SpecimenScore {
   specimen: SpecimenName;
   /**
@@ -40,8 +59,8 @@ export interface SpecimenScore {
    * unanimous "all specimens identical" result out of `null === null`.
    */
   aggregateScore: number | null;
-  /** Which field this was read from. Recorded so a dead reader is identifiable after the fact. */
-  sourceField: string;
+  /** Minted by `readAggregateScore`. Cannot be hand-written. */
+  provenance: ScoreProvenance;
 }
 
 export interface OrderingVerdict {
@@ -54,6 +73,29 @@ export interface OrderingVerdict {
 
 /** The canonical score field. Reading `total` or `score` instead yields null for every row. */
 export const SCORE_FIELD = "aggregate_score";
+
+/**
+ * THE ONLY SANCTIONED SCORE READER. Every SpecimenScore must be built through this.
+ *
+ * Deliberately strict, in the direction that costs us runs rather than the direction that costs us
+ * truth:
+ *  - a missing field is `null`, never `0`;
+ *  - a non-finite number (NaN, Infinity) is `null` — those arrive from arithmetic on absent data
+ *    and would otherwise present as real scores;
+ *  - a numeric STRING is `null`. It means something upstream stringified the row, and silently
+ *    coercing it would hide that.
+ */
+export function readAggregateScore(
+  specimen: SpecimenName,
+  row: Record<string, unknown> | null | undefined,
+): SpecimenScore {
+  // The brand is compile-time only — `declare const` emits no runtime value, so it is never set
+  // as a key. The guarantee is that the TYPE cannot be produced elsewhere without a cast.
+  const provenance = { field: SCORE_FIELD } as unknown as ScoreProvenance;
+  const raw = row?.[SCORE_FIELD];
+  const usable = typeof raw === "number" && Number.isFinite(raw);
+  return { specimen, aggregateScore: usable ? raw : null, provenance };
+}
 
 /**
  * Rule on a set of specimen scores.
@@ -80,12 +122,12 @@ export function judgeOrdering(scores: SpecimenScore[]): OrderingVerdict {
   }
 
   // --- 2. LIVE-READER GATE. Before any claim about the data, prove the reader read. ---
-  const wrongField = scores.filter((s) => s.sourceField !== SCORE_FIELD);
+  const wrongField = scores.filter((s) => s.provenance?.field !== SCORE_FIELD);
   if (wrongField.length > 0) {
     return {
       state: "inconclusive",
       reason:
-        `scores were read from ${[...new Set(wrongField.map((s) => s.sourceField))].join(", ")}, ` +
+        `scores carry provenance ${[...new Set(wrongField.map((s) => s.provenance?.field ?? "none"))].join(", ")}, ` +
         `not ${SCORE_FIELD} — reader not proven live, result inadmissible`,
     };
   }

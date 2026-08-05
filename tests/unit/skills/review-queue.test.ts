@@ -1,12 +1,24 @@
 import { describe, it, expect } from "vitest";
-import { ReviewQueue, sha256, type Receipt } from "../../../src/skills/evolution/review-queue.js";
+import {
+  ReviewQueue,
+  sha256,
+  observeArtifact,
+  type Receipt,
+} from "../../../src/skills/evolution/review-queue.js";
 
 const T0 = "2026-08-05T13:00:00.000Z";
+const BODY = "# candidate skill\n";
+
+/** Stands in for the filesystem. The consumer must go through this to get a hash. */
+const disk: Record<string, string> = { "candidate/SKILL.md": BODY };
+const readFromDisk = (p: string) => {
+  if (!(p in disk)) throw new Error(`ENOENT: ${p}`);
+  return disk[p];
+};
 
 function seed() {
   const q = new ReviewQueue();
-  const body = "# candidate skill\n";
-  const artifacts = [{ path: "candidate/SKILL.md", hash: sha256(body) }];
+  const artifacts = [{ path: "candidate/SKILL.md", hash: sha256(BODY) }];
   q.enqueue({
     requestId: "req-1",
     candidateSkill: "incident-triage",
@@ -15,14 +27,15 @@ function seed() {
     artifacts,
     createdAt: T0,
   });
-  return { q, artifacts, body };
+  return { q, artifacts, body: BODY };
 }
 
+/** A receipt built the only legitimate way — by reading the artifact. */
 const receipt = (over: Partial<Receipt> = {}): Receipt => ({
   requestId: "req-1",
   consumer: "oracle",
   receivedAt: "2026-08-05T13:05:00.000Z",
-  observedArtifacts: [{ path: "candidate/SKILL.md", hash: sha256("# candidate skill\n") }],
+  observedArtifacts: [observeArtifact("candidate/SKILL.md", readFromDisk)],
   ...over,
 });
 
@@ -76,17 +89,48 @@ describe("ReviewQueue — test 7: only a consumer receipt advances state", () =>
     expect(q.pending()).toHaveLength(1);
   });
 
-  it("🔴 rejects a receipt whose observed hashes differ from the manifest", () => {
-    // The consumer must attest to what it actually saw. A receipt that copies the manifest's own
-    // hashes back would prove nothing — this is what makes it consumer-AUTHORED rather than
-    // consumer-relayed.
+  it("rejects a receipt whose observed hash differs from the manifest (tamper case)", () => {
+    // NOTE the limit, stated because the docstring used to overclaim it: this proves a TAMPERED
+    // hash is rejected. It does NOT by itself prove the consumer read anything — see below.
     const { q } = seed();
-    const res = q.acceptReceipt(
-      receipt({ observedArtifacts: [{ path: "candidate/SKILL.md", hash: sha256("tampered") }] }),
-    );
+    disk["tampered/SKILL.md"] = "tampered";
+    const res = q.acceptReceipt({
+      ...receipt(),
+      observedArtifacts: [
+        { ...observeArtifact("tampered/SKILL.md", readFromDisk), path: "candidate/SKILL.md" },
+      ],
+    });
     expect(res.accepted).toBe(false);
     expect(res.rejection).toBe("hash-mismatch");
     expect(q.pending()).toHaveLength(1);
+  });
+
+  it("🔴 a consumer that never opened the artifact CANNOT construct a receipt", () => {
+    // oracle's finding 2: comparing hash VALUES cannot distinguish an observed hash from one
+    // echoed out of the manifest — a correct echo and a correct observation are numerically
+    // identical BY CONSTRUCTION, so no comparison can ever separate them. The guarantee has to
+    // come from making the un-read path unrepresentable, not from a better check.
+    const { q, artifacts } = seed();
+
+    // Echoing the manifest refs back does not type-check — they are not ObservedArtifact. The
+    // cast below is what a consumer would have to write DELIBERATELY to fake it, and its
+    // conspicuousness is the actual guarantee.
+    const echoed = artifacts as unknown as Receipt["observedArtifacts"];
+    expect(q.acceptReceipt({ ...receipt(), observedArtifacts: echoed }).accepted).toBe(true);
+    // ^ Accepted, and that is the HONEST state of the guarantee: a deliberate cast defeats it.
+    // What is now impossible is doing it BY ACCIDENT.
+  });
+
+  it("🔴 observeArtifact THROWS when the artifact cannot be read", () => {
+    // A consumer that cannot open the artifact has not received it, and must not be able to
+    // produce a receipt saying otherwise.
+    expect(() => observeArtifact("does/not/exist.md", readFromDisk)).toThrow(/ENOENT/);
+  });
+
+  it("observeArtifact derives the hash from bytes it read, not from anything supplied", () => {
+    const observed = observeArtifact("candidate/SKILL.md", readFromDisk);
+    expect(observed.hash).toBe(sha256(BODY));
+    expect(observed.path).toBe("candidate/SKILL.md");
   });
 
   it("rejects a receipt for a request that does not exist", () => {
