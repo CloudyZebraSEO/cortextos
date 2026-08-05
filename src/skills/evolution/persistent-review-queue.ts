@@ -14,7 +14,6 @@ interface ProducerStatus {
   stage: RequestStage;
   notificationId: string | null;
 }
-
 function assertRequestId(requestId: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(requestId)) {
     throw new Error(`INVALID_REQUEST_ID: ${requestId}`);
@@ -155,4 +154,3 @@ export class PersistentReviewQueue {
     return this.queue.size();
   }
 }
-
