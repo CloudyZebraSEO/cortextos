@@ -197,6 +197,7 @@ describe('skill evolution candidate workspace', () => {
     expect(written.replace(/\r\n/g, '\n')).toBe(candidate);
     const diff = readFileSync(join(workspace, 'candidate.diff'), 'utf8');
     expect(diff).not.toContain('\r');
+    expect(diff.split('\n').filter(Boolean).every(line => !/[ \t]+$/.test(line))).toBe(true);
     expect((diff.match(/^-name:/gm) ?? [])).toHaveLength(0);
     expect(diff).toContain('-description: Baseline skill');
     expect(diff).toContain('+description: Improved skill');

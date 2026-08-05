@@ -153,12 +153,9 @@ function normalizeLineEndingsLike(baseline: string, candidate: string): string {
 function unifiedDiff(baseline: string, candidate: string): string {
   const before = baseline.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
   const after = candidate.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
-  const output = [
-    '--- baseline/SKILL.md',
-    '+++ candidate/SKILL.md',
-    `@@ -1,${before.length} +1,${after.length} @@`,
-  ];
+  const output = ['--- baseline/SKILL.md', '+++ candidate/SKILL.md'];
   if (before.length * after.length > 1_000_000) {
+    output.push(`@@ -1,${before.length} +1,${after.length} @@`);
     output.push(...before.map(line => `-${line}`), ...after.map(line => `+${line}`));
     return `${output.join('\n')}\n`;
   }
@@ -171,23 +168,60 @@ function unifiedDiff(baseline: string, candidate: string): string {
         : Math.max(lengths[left + 1][right], lengths[left][right + 1]);
     }
   }
+  const operations: Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> = [];
   let left = 0;
   let right = 0;
   while (left < before.length && right < after.length) {
     if (before[left] === after[right]) {
-      output.push(` ${before[left]}`);
+      operations.push({ kind: 'equal', line: before[left] });
       left += 1;
       right += 1;
     } else if (lengths[left + 1][right] >= lengths[left][right + 1]) {
-      output.push(`-${before[left]}`);
+      operations.push({ kind: 'delete', line: before[left] });
       left += 1;
     } else {
-      output.push(`+${after[right]}`);
+      operations.push({ kind: 'insert', line: after[right] });
       right += 1;
     }
   }
-  while (left < before.length) output.push(`-${before[left++]}`);
-  while (right < after.length) output.push(`+${after[right++]}`);
+  while (left < before.length) operations.push({ kind: 'delete', line: before[left++] });
+  while (right < after.length) operations.push({ kind: 'insert', line: after[right++] });
+
+  let oldLine = 1;
+  let newLine = 1;
+  let index = 0;
+  while (index < operations.length) {
+    if (operations[index].kind === 'equal') {
+      oldLine += 1;
+      newLine += 1;
+      index += 1;
+      continue;
+    }
+    const oldStart = oldLine;
+    const newStart = newLine;
+    let oldCount = 0;
+    let newCount = 0;
+    const changed: string[] = [];
+    while (index < operations.length && operations[index].kind !== 'equal') {
+      const operation = operations[index];
+      if (operation.kind === 'delete') {
+        changed.push(`-${operation.line}`);
+        oldCount += 1;
+        oldLine += 1;
+      } else {
+        changed.push(`+${operation.line}`);
+        newCount += 1;
+        newLine += 1;
+      }
+      index += 1;
+    }
+    const oldRangeStart = oldCount === 0 ? oldStart - 1 : oldStart;
+    const newRangeStart = newCount === 0 ? newStart - 1 : newStart;
+    output.push(
+      `@@ -${oldRangeStart},${oldCount} +${newRangeStart},${newCount} @@`,
+      ...changed,
+    );
+  }
   return `${output.join('\n')}\n`;
 }
 
