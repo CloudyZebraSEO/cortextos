@@ -7,5 +7,5 @@ export {
   runExternalSkillValidator,
 } from './candidate.js';
 export { normalizeTranscript, collectJsonlRecords } from './transcript.js';
-export { evaluatePairedShift, runVersionedEvaluator } from './evaluator.js';
+export { evaluateCandidate, evaluatePairedShift, runVersionedEvaluator } from './evaluator.js';
 export type * from './types.js';

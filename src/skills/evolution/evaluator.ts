@@ -5,17 +5,27 @@ export interface JudgeIdentity {
   version: string;
 }
 
+export interface EvaluationProvenance {
+  promptVersion: string;
+  model: string;
+  rubricVersion: string;
+  caseSetVersion: string;
+}
+
 export interface RunVersionedEvaluatorOptions {
   judge: JudgeIdentity;
+  provenance: EvaluationProvenance;
   primary: () => Promise<Record<string, number>>;
   fallback?: {
     judge: JudgeIdentity;
+    provenance: EvaluationProvenance;
     evaluate: () => Promise<Record<string, number>>;
   };
 }
 
 export type VersionedEvaluatorResult = GateResult & {
   judge: JudgeIdentity;
+  provenance: EvaluationProvenance;
   fallbackUsed: boolean;
   fallbackReason?: string;
   vector?: Record<string, number>;
@@ -31,29 +41,79 @@ export async function runVersionedEvaluator(
   try {
     return {
       state: 'pass', code: 'EVALUATED_WITH_PRIMARY', judge: options.judge,
-      fallbackUsed: false, vector: await options.primary(),
+      provenance: options.provenance, fallbackUsed: false, vector: await options.primary(),
     };
   } catch (primaryError) {
     const fallbackReason = `Primary evaluator failed: ${errorMessage(primaryError)}`;
     if (!options.fallback) {
       return {
         state: 'unavailable', code: 'EVALUATOR_UNAVAILABLE', judge: options.judge,
-        fallbackUsed: false, reason: fallbackReason,
+        provenance: options.provenance, fallbackUsed: false, reason: fallbackReason,
       };
     }
     try {
       return {
         state: 'pass', code: 'EVALUATED_WITH_FALLBACK', judge: options.fallback.judge,
+        provenance: options.fallback.provenance,
         fallbackUsed: true, fallbackReason, vector: await options.fallback.evaluate(),
       };
     } catch (fallbackError) {
       return {
         state: 'unavailable', code: 'EVALUATOR_AND_FALLBACK_UNAVAILABLE',
         judge: options.fallback.judge, fallbackUsed: true, fallbackReason,
+        provenance: options.fallback.provenance,
         reason: `Fallback evaluator failed: ${errorMessage(fallbackError)}`,
       };
     }
   }
+}
+
+export interface EvaluateCandidateOptions {
+  structuralGates: Array<() => GateResult>;
+  evaluator: RunVersionedEvaluatorOptions;
+}
+
+export type CandidateEvaluationResult = GateResult & {
+  phase: 'structural' | 'judge';
+  judgeInvoked: boolean;
+  structuralResults: GateResult[];
+  judge?: VersionedEvaluatorResult;
+  provenance?: EvaluationProvenance;
+};
+
+export async function evaluateCandidate(
+  options: EvaluateCandidateOptions,
+): Promise<CandidateEvaluationResult> {
+  const structuralResults: GateResult[] = [];
+  for (const gate of options.structuralGates) {
+    let result: GateResult;
+    try {
+      result = gate();
+    } catch (error) {
+      result = {
+        state: 'unavailable', code: 'STRUCTURAL_GATE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    structuralResults.push(result);
+    if (result.state !== 'pass') {
+      return {
+        ...result, phase: 'structural', judgeInvoked: false, structuralResults,
+      };
+    }
+  }
+
+  const judge = await runVersionedEvaluator(options.evaluator);
+  return {
+    state: judge.state,
+    code: judge.code,
+    reason: judge.reason,
+    phase: 'judge',
+    judgeInvoked: true,
+    structuralResults,
+    judge,
+    provenance: judge.provenance,
+  };
 }
 
 export interface EvaluatePairedShiftOptions {
@@ -121,4 +181,3 @@ export function evaluatePairedShift(options: EvaluatePairedShiftOptions): Paired
   }
   return baseResult('pass', 'CANDIDATE_IMPROVED', pairs, meanShift, minimumDetectableShift);
 }
-

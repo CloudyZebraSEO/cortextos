@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { evaluatePairedShift, runVersionedEvaluator } from '../../../src/skills/evolution';
+import {
+  evaluateCandidate,
+  evaluatePairedShift,
+  runVersionedEvaluator,
+} from '../../../src/skills/evolution';
+
+const provenance = {
+  promptVersion: 'prompt-v3',
+  model: 'judge-model-2026-08',
+  rubricVersion: 'rubric-v2',
+  caseSetVersion: 'cases-2026-08-05',
+};
 
 describe('skill evolution evaluator boundary', () => {
   it('makes primary evaluator failure loud when no fallback exists', async () => {
     const result = await runVersionedEvaluator({
       judge: { id: 'primary-judge', version: '2026-08-05' },
+      provenance,
       primary: async () => { throw new Error('primary offline'); },
     });
 
@@ -12,6 +24,7 @@ describe('skill evolution evaluator boundary', () => {
       state: 'unavailable', code: 'EVALUATOR_UNAVAILABLE',
       judge: { id: 'primary-judge', version: '2026-08-05' },
       fallbackUsed: false,
+      provenance,
     });
     expect(result.reason).toContain('primary offline');
   });
@@ -19,9 +32,11 @@ describe('skill evolution evaluator boundary', () => {
   it('records fallback identity and the primary failure instead of silently degrading', async () => {
     const result = await runVersionedEvaluator({
       judge: { id: 'primary-judge', version: '2026-08-05' },
+      provenance,
       primary: async () => { throw new Error('rate limited'); },
       fallback: {
         judge: { id: 'offline-judge', version: 'fixture-v1' },
+        provenance: { ...provenance, model: 'offline-judge' },
         evaluate: async () => ({ trigger: 7, evidence: 9 }),
       },
     });
@@ -29,9 +44,51 @@ describe('skill evolution evaluator boundary', () => {
     expect(result).toMatchObject({
       state: 'pass', code: 'EVALUATED_WITH_FALLBACK', fallbackUsed: true,
       judge: { id: 'offline-judge', version: 'fixture-v1' },
+      provenance: { ...provenance, model: 'offline-judge' },
     });
     expect(result.fallbackReason).toContain('rate limited');
     expect(result.vector).toEqual({ trigger: 7, evidence: 9 });
+  });
+
+  it('runs deterministic structural gates before the judge and never invokes judge on a failed gate', async () => {
+    let judgeCalls = 0;
+    const result = await evaluateCandidate({
+      structuralGates: [
+        () => ({ state: 'pass', code: 'VALID_SKILL' }),
+        () => ({ state: 'fail', code: 'MATERIALIZATION_UNCHANGED' }),
+      ],
+      evaluator: {
+        judge: { id: 'primary-judge', version: '2026-08-05' },
+        provenance,
+        primary: async () => {
+          judgeCalls += 1;
+          return { quality: 10 };
+        },
+      },
+    });
+
+    expect(result).toMatchObject({
+      state: 'fail', code: 'MATERIALIZATION_UNCHANGED',
+      phase: 'structural', judgeInvoked: false,
+    });
+    expect(judgeCalls).toBe(0);
+  });
+
+  it('persists complete provenance when structural gates pass and the judge runs', async () => {
+    const result = await evaluateCandidate({
+      structuralGates: [() => ({ state: 'pass', code: 'VALID_SKILL' })],
+      evaluator: {
+        judge: { id: 'primary-judge', version: '2026-08-05' },
+        provenance,
+        primary: async () => ({ quality: 9 }),
+      },
+    });
+
+    expect(result).toMatchObject({
+      state: 'pass', phase: 'judge', judgeInvoked: true,
+      provenance,
+      structuralResults: [{ state: 'pass', code: 'VALID_SKILL' }],
+    });
   });
 
   it('reports insufficient paired samples as INCONCLUSIVE, not no-effect', () => {
