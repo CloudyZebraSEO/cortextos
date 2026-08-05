@@ -91,20 +91,25 @@ export class ReviewQueue {
     artifacts: ArtifactRef[];
     createdAt: string;
   }): RequestRecord {
+    const manifest: RequestManifest = Object.freeze({
+      requestId: input.requestId,
+      candidateSkill: input.candidateSkill,
+      producer: input.producer,
+      consumer: input.consumer,
+      artifacts: Object.freeze([...input.artifacts]),
+      createdAt: input.createdAt,
+    });
     if (this.records.has(input.requestId)) {
       // Idempotent by request id. This is what stops a lost notification from being "fixed" by
       // creating a second candidate for the same work.
-      return this.records.get(input.requestId)!;
+      const existing = this.records.get(input.requestId)!;
+      if (JSON.stringify(existing.manifest) !== JSON.stringify(manifest)) {
+        throw new Error(`REQUEST_ID_COLLISION: ${input.requestId} names a different immutable manifest`);
+      }
+      return existing;
     }
     const record: RequestRecord = {
-      manifest: Object.freeze({
-        requestId: input.requestId,
-        candidateSkill: input.candidateSkill,
-        producer: input.producer,
-        consumer: input.consumer,
-        artifacts: Object.freeze([...input.artifacts]),
-        createdAt: input.createdAt,
-      }),
+      manifest,
       stage: "queued",
       receipt: null,
       notificationId: null,
@@ -138,14 +143,19 @@ export class ReviewQueue {
    * hashes the consumer observed itself.
    */
   acceptReceipt(receipt: Receipt): AcceptResult {
+    const validation = this.validateReceipt(receipt);
+    if (!validation.accepted) return validation;
     const record = this.records.get(receipt.requestId);
-    if (!record) {
-      return { accepted: false, rejection: "unknown-request" };
-    }
-    if (record.receipt !== null) {
-      // Exactly-once. A redelivered message must not advance state twice.
-      return { accepted: false, rejection: "already-receipted" };
-    }
+    record!.receipt = receipt;
+    record!.stage = "receipted";
+    return { accepted: true };
+  }
+
+  /** Validate without mutating, so durable adapters can persist before advancing memory. */
+  validateReceipt(receipt: Receipt): AcceptResult {
+    const record = this.records.get(receipt.requestId);
+    if (!record) return { accepted: false, rejection: "unknown-request" };
+    if (record.receipt !== null) return { accepted: false, rejection: "already-receipted" };
     if (receipt.consumer !== record.manifest.consumer) {
       return {
         accepted: false,
@@ -173,8 +183,6 @@ export class ReviewQueue {
       }
     }
 
-    record.receipt = receipt;
-    record.stage = "receipted";
     return { accepted: true };
   }
 

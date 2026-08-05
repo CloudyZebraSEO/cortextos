@@ -119,6 +119,19 @@ describe("ReviewQueue — test 8: lost-notification reconciliation", () => {
     expect(q.size()).toBe(1);
   });
 
+  it("rejects a reused request id whose immutable manifest differs", () => {
+    const { q, artifacts } = seed();
+    expect(() => q.enqueue({
+      requestId: "req-1",
+      candidateSkill: "different-skill",
+      producer: "atlas",
+      consumer: "oracle",
+      artifacts,
+      createdAt: T0,
+    })).toThrow("REQUEST_ID_COLLISION");
+    expect(q.size()).toBe(1);
+  });
+
   it("does not re-surface a request that is younger than the reconciliation window", () => {
     const { q } = seed();
     const stale = q.reconcile(new Date("2026-08-05T13:02:00.000Z"), 5 * 60_000);
