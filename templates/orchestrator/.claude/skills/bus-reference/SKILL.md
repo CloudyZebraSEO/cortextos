@@ -122,7 +122,7 @@ Check for incoming messages from other agents. Run this EVERY heartbeat.
 ```bash
 cortextos bus check-inbox
 
- **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Returns when non-consuming `peekInbox` ships.**
+ **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Use `cortextos bus peek-inbox [--agent <name>]` instead — it reports queue depth and message ids WITHOUT consuming.**
 ```
 
 Returns a list of messages. Each has an ID you must ACK.
