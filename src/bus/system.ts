@@ -466,6 +466,7 @@ export async function postActivity(
   org: string,
   message: string,
   replyMarkup?: object,
+  timeoutMs?: number,
 ): Promise<boolean> {
   // Look for activity-channel.env
   const candidates = [
@@ -511,7 +512,7 @@ export async function postActivity(
 
   try {
     const api = new TelegramAPI(botToken);
-    await api.sendMessage(chatId, message, replyMarkup);
+    await api.sendMessage(chatId, message, replyMarkup, timeoutMs ? { timeoutMs } : undefined);
     return true;
   } catch {
     return false;
