@@ -4,6 +4,7 @@ import { join, resolve } from 'path';
 import { atomicWriteSync } from '../../utils/atomic.js';
 import {
   SPECIMEN_ORDER,
+  SCORE_FIELD,
   assertLengthInversion,
   judgeOrdering,
   measure,
@@ -36,6 +37,45 @@ export interface StructuralControlArtifact {
     score_provenance: { field: string };
   }>;
   limitation: string;
+}
+
+export type StructuralControlLoadResult =
+  | { state: 'pass'; code: 'STRUCTURAL_ARTIFACT_LOADED'; artifact: StructuralControlArtifact }
+  | { state: 'inconclusive'; code: 'STRUCTURAL_ARTIFACT_PROVENANCE_MISSING'; reason: string }
+  | { state: 'unavailable'; code: 'STRUCTURAL_ARTIFACT_UNAVAILABLE'; reason: string };
+
+/**
+ * The sanctioned read boundary for persisted structural-control artifacts. A pre-fix score without
+ * field provenance is inadmissible rather than silently trusted. Callers can still bypass this
+ * function with raw JSON.parse; the guarantee is an existing checked path, not access control.
+ */
+export function loadStructuralControlArtifact(path: string): StructuralControlLoadResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(resolve(path), 'utf8')) as unknown;
+  } catch (error) {
+    return {
+      state: 'unavailable', code: 'STRUCTURAL_ARTIFACT_UNAVAILABLE',
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const candidate = parsed as Partial<StructuralControlArtifact>;
+  if (!Array.isArray(candidate.specimens)) {
+    return {
+      state: 'unavailable', code: 'STRUCTURAL_ARTIFACT_UNAVAILABLE',
+      reason: 'specimens array is absent or unreadable',
+    };
+  }
+  const missing = candidate.specimens
+    .filter(item => item?.score_provenance?.field !== SCORE_FIELD)
+    .map(item => item?.specimen ?? 'unknown');
+  if (missing.length > 0) {
+    return {
+      state: 'inconclusive', code: 'STRUCTURAL_ARTIFACT_PROVENANCE_MISSING',
+      reason: `persisted score provenance absent or non-canonical for: ${missing.join(', ')}`,
+    };
+  }
+  return { state: 'pass', code: 'STRUCTURAL_ARTIFACT_LOADED', artifact: candidate as StructuralControlArtifact };
 }
 
 export function runStructuralSpecimenControl(options: {

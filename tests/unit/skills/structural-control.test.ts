@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { runStructuralSpecimenControl } from '../../../src/skills/evolution/structural-control';
+import {
+  loadStructuralControlArtifact,
+  runStructuralSpecimenControl,
+} from '../../../src/skills/evolution/structural-control';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -41,5 +44,39 @@ describe('durable structural specimen control', () => {
     expect(persisted).toEqual(result);
     expect(persisted.specimens.every((item: any) => item.score_provenance.field === 'aggregate_score'))
       .toBe(true);
+    expect(loadStructuralControlArtifact(artifactPath)).toMatchObject({
+      state: 'pass', code: 'STRUCTURAL_ARTIFACT_LOADED', artifact: result,
+    });
+  });
+
+  it('loads a pre-fix-shaped persisted score as INCONCLUSIVE, never as trusted numbers', () => {
+    const outputDir = mkdtempSync(join(tmpdir(), 'structural-control-legacy-'));
+    dirs.push(outputDir);
+    const artifactPath = join(outputDir, 'legacy.json');
+    const currentPath = join(outputDir, 'current.json');
+    runStructuralSpecimenControl({
+      fixtureRoot: join(__dirname, '..', '..', 'fixtures', 'skill-specimens'),
+      artifactPath: currentPath,
+      evaluatorVersion: 'structural-v1',
+    });
+    const legacy = JSON.parse(readFileSync(currentPath, 'utf8'));
+    for (const specimen of legacy.specimens) delete specimen.score_provenance;
+    writeFileSync(artifactPath, JSON.stringify(legacy));
+
+    const loaded = loadStructuralControlArtifact(artifactPath);
+    expect(loaded).toMatchObject({
+      state: 'inconclusive', code: 'STRUCTURAL_ARTIFACT_PROVENANCE_MISSING',
+    });
+    expect(loaded).not.toHaveProperty('artifact');
+  });
+
+  it('reports malformed persisted state as unavailable rather than an empty healthy artifact', () => {
+    const outputDir = mkdtempSync(join(tmpdir(), 'structural-control-corrupt-'));
+    dirs.push(outputDir);
+    const artifactPath = join(outputDir, 'corrupt.json');
+    writeFileSync(artifactPath, '{broken');
+    expect(loadStructuralControlArtifact(artifactPath)).toMatchObject({
+      state: 'unavailable', code: 'STRUCTURAL_ARTIFACT_UNAVAILABLE',
+    });
   });
 });
