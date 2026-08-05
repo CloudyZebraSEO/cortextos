@@ -127,6 +127,271 @@ export function sendMessage(
   return msgId;
 }
 
+export type ConsumerReceiptLocation = 'inbox' | 'inflight' | 'processed';
+
+export type ConsumerReceiptCheck =
+  | {
+    state: 'pass';
+    code: 'CONSUMER_RECEIPT_FOUND';
+    originalMessageId: string;
+    receiptMessageId: string;
+    consumer: string;
+    location: ConsumerReceiptLocation;
+    receivedAt: string;
+  }
+  | {
+    state: 'inconclusive';
+    code: 'CONSUMER_RECEIPT_MISSING';
+    originalMessageId: string;
+    consumer: string;
+    reason: string;
+  }
+  | {
+    state: 'fail';
+    code:
+      | 'CONSUMER_RECEIPT_TOKEN_MISMATCH'
+      | 'CONSUMER_RECEIPT_CONSUMER_MISMATCH'
+      | 'CONSUMER_RECEIPT_MESSAGE_MISMATCH';
+    originalMessageId: string;
+    consumer: string;
+    actualConsumer?: string;
+    receiptMessageId: string;
+    reason: string;
+  }
+  | {
+    state: 'unavailable';
+    code:
+      | 'CONSUMER_RECEIPT_SIGNING_KEY_UNAVAILABLE'
+      | 'CONSUMER_RECEIPT_SIGNATURE_INVALID'
+      | 'CONSUMER_RECEIPT_SCAN_UNAVAILABLE';
+    originalMessageId: string;
+    consumer: string;
+    receiptMessageId?: string;
+    reason: string;
+  };
+
+interface ConsumerReceiptBody {
+  type: 'cortextos.consumer-receipt.v1';
+  message_id: string;
+  token: string;
+}
+
+interface LocatedMessage {
+  message: InboxMessage;
+  location: ConsumerReceiptLocation;
+}
+
+export function formatConsumerReceipt(originalMessageId: string, token: string): string {
+  if (!originalMessageId.trim()) throw new Error('Original message id is required.');
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
+    throw new Error('Receipt token must be 32-128 URL-safe unpredictable characters.');
+  }
+  return JSON.stringify({
+    type: 'cortextos.consumer-receipt.v1',
+    message_id: originalMessageId,
+    token,
+  } satisfies ConsumerReceiptBody);
+}
+
+function readReceiptBody(text: string): ConsumerReceiptBody | null {
+  try {
+    const body = JSON.parse(text) as Partial<ConsumerReceiptBody>;
+    if (
+      body.type !== 'cortextos.consumer-receipt.v1'
+      || typeof body.message_id !== 'string'
+      || typeof body.token !== 'string'
+    ) return null;
+    return body as ConsumerReceiptBody;
+  } catch {
+    return null;
+  }
+}
+
+function equalToken(actual: string, expected: string): boolean {
+  const actualBytes = Buffer.from(actual, 'utf8');
+  const expectedBytes = Buffer.from(expected, 'utf8');
+  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+}
+
+function readReceiptMessages(paths: BusPaths): {
+  messages: LocatedMessage[];
+  raced: boolean;
+  error?: string;
+} {
+  const locations: Array<[ConsumerReceiptLocation, string]> = [
+    ['inbox', paths.inbox],
+    ['inflight', paths.inflight],
+    ['processed', paths.processed],
+  ];
+  const messages: LocatedMessage[] = [];
+  let raced = false;
+  for (const [location, dir] of locations) {
+    let files: string[];
+    try {
+      files = readdirSync(dir).filter(file => file.endsWith('.json') && !file.startsWith('.'));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') continue;
+      return { messages, raced, error: `${location}: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(dir, file), 'utf8')) as InboxMessage;
+        if (
+          typeof parsed.id !== 'string'
+          || typeof parsed.from !== 'string'
+          || typeof parsed.to !== 'string'
+          || typeof parsed.text !== 'string'
+        ) {
+          return { messages, raced, error: `${location}/${file}: invalid message shape` };
+        }
+        messages.push({ message: parsed, location });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          raced = true;
+          continue;
+        }
+        return { messages, raced, error: `${location}/${file}: ${error instanceof Error ? error.message : String(error)}` };
+      }
+    }
+  }
+  return { messages, raced };
+}
+
+/**
+ * Find a consumer-authored receipt without consuming or acknowledging any bus file.
+ *
+ * The signed JSON body repeats the original message id because the legacy bus HMAC
+ * does not cover `reply_to`. The unpredictable token must be placed in the original
+ * challenge before sending; this query proves the named consumer authored a reply
+ * containing it, not where the consumer learned it.
+ */
+export function checkConsumerReceipt(
+  paths: BusPaths,
+  currentAgent: string,
+  expectedConsumer: string,
+  originalMessageId: string,
+  token: string,
+): ConsumerReceiptCheck {
+  validateAgentName(currentAgent);
+  validateAgentName(expectedConsumer);
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
+    return {
+      state: 'unavailable', code: 'CONSUMER_RECEIPT_SCAN_UNAVAILABLE',
+      originalMessageId, consumer: expectedConsumer,
+      reason: 'Receipt token must be 32-128 URL-safe unpredictable characters.',
+    };
+  }
+  const signingKey = loadSigningKey(paths.ctxRoot);
+  if (!signingKey) {
+    return {
+      state: 'unavailable', code: 'CONSUMER_RECEIPT_SIGNING_KEY_UNAVAILABLE',
+      originalMessageId, consumer: expectedConsumer,
+      reason: 'A bus signing key is required to attribute the receipt to a consumer.',
+    };
+  }
+
+  let scan = readReceiptMessages(paths);
+  if (scan.raced && !scan.error) scan = readReceiptMessages(paths);
+  if (scan.error || scan.raced) {
+    return {
+      state: 'unavailable', code: 'CONSUMER_RECEIPT_SCAN_UNAVAILABLE',
+      originalMessageId, consumer: expectedConsumer,
+      reason: scan.error ?? 'Receipt files moved during both non-consuming scan attempts.',
+    };
+  }
+
+  const candidates = scan.messages.flatMap(located => {
+    const body = readReceiptBody(located.message.text);
+    if (!body) return [];
+    if (located.message.reply_to !== originalMessageId && body.message_id !== originalMessageId) return [];
+    return [{ ...located, body }];
+  });
+
+  const authenticated: typeof candidates = [];
+  let invalidSignature: (typeof candidates)[number] | undefined;
+  for (const candidate of candidates) {
+    const { message, body, location } = candidate;
+    if (!message.sig || !hmacVerify(signingKey, signPayload(message.id, message.from, message.to, message.text), message.sig)) {
+      invalidSignature ??= candidate;
+      continue;
+    }
+    authenticated.push(candidate);
+    if (
+      message.from === expectedConsumer
+      && message.to === currentAgent
+      && message.reply_to === originalMessageId
+      && body.message_id === originalMessageId
+      && equalToken(body.token, token)
+    ) {
+      return {
+        state: 'pass', code: 'CONSUMER_RECEIPT_FOUND',
+        originalMessageId, receiptMessageId: message.id, consumer: expectedConsumer,
+        location, receivedAt: message.timestamp,
+      };
+    }
+  }
+
+  if (invalidSignature) {
+    return {
+      state: 'unavailable', code: 'CONSUMER_RECEIPT_SIGNATURE_INVALID',
+      originalMessageId, consumer: expectedConsumer,
+      receiptMessageId: invalidSignature.message.id,
+      reason: 'A matching receipt-shaped reply failed bus signature verification.',
+    };
+  }
+
+  const wrongToken = authenticated.find(candidate =>
+    candidate.message.from === expectedConsumer
+    && candidate.message.to === currentAgent
+    && candidate.message.reply_to === originalMessageId
+    && candidate.body.message_id === originalMessageId
+    && !equalToken(candidate.body.token, token));
+  if (wrongToken) {
+    return {
+      state: 'fail', code: 'CONSUMER_RECEIPT_TOKEN_MISMATCH',
+      originalMessageId, consumer: expectedConsumer, receiptMessageId: wrongToken.message.id,
+      reason: 'The expected consumer replied to this message with a different receipt token.',
+    };
+  }
+
+  const wrongConsumer = authenticated.find(candidate =>
+    candidate.message.from !== expectedConsumer
+    && candidate.message.to === currentAgent
+    && candidate.message.reply_to === originalMessageId
+    && candidate.body.message_id === originalMessageId
+    && equalToken(candidate.body.token, token));
+  if (wrongConsumer) {
+    return {
+      state: 'fail', code: 'CONSUMER_RECEIPT_CONSUMER_MISMATCH',
+      originalMessageId, consumer: expectedConsumer, actualConsumer: wrongConsumer.message.from,
+      receiptMessageId: wrongConsumer.message.id,
+      reason: 'The challenged token was returned by a different consumer.',
+    };
+  }
+
+  const wrongMessage = authenticated.find(candidate =>
+    candidate.message.from === expectedConsumer
+    && candidate.message.to === currentAgent
+    && candidate.message.reply_to === originalMessageId
+    && candidate.body.message_id !== originalMessageId
+    && equalToken(candidate.body.token, token));
+  if (wrongMessage) {
+    return {
+      state: 'fail', code: 'CONSUMER_RECEIPT_MESSAGE_MISMATCH',
+      originalMessageId, consumer: expectedConsumer, receiptMessageId: wrongMessage.message.id,
+      reason: 'The signed receipt body names a different original message.',
+    };
+  }
+
+  return {
+    state: 'inconclusive', code: 'CONSUMER_RECEIPT_MISSING',
+    originalMessageId, consumer: expectedConsumer,
+    reason: 'No signed consumer reply matches the message id and receipt token.',
+  };
+}
+
 /**
  * Check inbox for pending messages.
  * Reads inbox directory, moves messages to inflight, returns sorted array.
