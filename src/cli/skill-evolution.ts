@@ -1,6 +1,7 @@
 import { Command } from 'commander';
+import { createHash } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { dirname, isAbsolute, join, resolve } from 'path';
 import {
   collectJsonlRecords,
   commitRunAndCursor,
@@ -9,11 +10,13 @@ import {
   extractSkillEvidence,
   materializeCandidate,
   normalizeSkillFrontmatter,
+  PersistentReviewQueue,
   runExternalSkillValidator,
   runStructuralSpecimenControl,
   validateSkillFile,
 } from '../skills/evolution/index.js';
 import type { SkillScoreObservation, TranscriptRuntime } from '../skills/evolution/types.js';
+import type { RequestManifest, RequestStage } from '../skills/evolution/review-queue.js';
 
 function printResult(result: unknown): void {
   console.log(JSON.stringify(result, null, 2));
@@ -33,8 +36,161 @@ function readCursorOffset(stateDir: string): number {
   return parsed.offset as number;
 }
 
+function readJsonFile<T>(path: string): T {
+  return JSON.parse(readFileSync(path, 'utf8')) as T;
+}
+
+function hashFile(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
 export const skillEvolutionCommand = new Command('skill-evolution')
   .description('Canonical skill evidence, discrimination, and candidate adapters');
+
+skillEvolutionCommand
+  .command('review-enqueue')
+  .description('Persist an immutable producer manifest without claiming delivery')
+  .requiredOption('--state-dir <path>', 'Explicit durable queue directory')
+  .requiredOption('--manifest <path>', 'Immutable review manifest JSON')
+  .action((options: { stateDir: string; manifest: string }) => {
+    try {
+      const manifest = readJsonFile<RequestManifest>(options.manifest);
+      const queue = new PersistentReviewQueue(options.stateDir);
+      const record = queue.enqueue({ ...manifest, artifacts: [...manifest.artifacts] });
+      printResult({ state: 'pass', code: 'REVIEW_QUEUED', record });
+    } catch (error) {
+      printResult({
+        state: 'unavailable', code: 'REVIEW_QUEUE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
+
+skillEvolutionCommand
+  .command('review-stage')
+  .description('Record producer-side telemetry; this never proves consumer receipt')
+  .requiredOption('--state-dir <path>', 'Explicit durable queue directory')
+  .requiredOption('--request-id <id>', 'Existing request id')
+  .requiredOption('--stage <stage>', 'queued, submitted, started, or completed')
+  .option('--notification-id <id>', 'Advisory sender-side notification id')
+  .action((options: {
+    stateDir: string; requestId: string; stage: RequestStage; notificationId?: string;
+  }) => {
+    try {
+      const queue = new PersistentReviewQueue(options.stateDir);
+      const advanced = queue.advanceProducerStage(options.requestId, options.stage);
+      if (!advanced) {
+        printResult({
+          state: 'fail', code: 'PRODUCER_STAGE_REJECTED',
+          request_id: options.requestId, requested_stage: options.stage,
+        });
+        process.exitCode = 1;
+        return;
+      }
+      if (options.notificationId) {
+        queue.recordNotification(options.requestId, options.notificationId);
+      }
+      printResult({
+        state: 'pass', code: 'PRODUCER_STAGE_RECORDED',
+        record: queue.get(options.requestId),
+        limitation: 'Producer telemetry is not consumer receipt and does not prove delivery.',
+      });
+    } catch (error) {
+      printResult({
+        state: 'unavailable', code: 'REVIEW_QUEUE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
+
+skillEvolutionCommand
+  .command('review-receive')
+  .description('Consumer reads and hashes artifacts, then writes the only advancing receipt')
+  .requiredOption('--state-dir <path>', 'Explicit durable queue directory')
+  .requiredOption('--request-id <id>', 'Existing request id')
+  .requiredOption('--artifact-root <path>', 'Base directory for relative manifest artifact paths')
+  .action((options: { stateDir: string; requestId: string; artifactRoot: string }) => {
+    try {
+      const consumer = process.env.CTX_AGENT_NAME;
+      if (!consumer) {
+        printResult({ state: 'unavailable', code: 'CONSUMER_IDENTITY_UNAVAILABLE' });
+        process.exitCode = 1;
+        return;
+      }
+      const queue = new PersistentReviewQueue(options.stateDir);
+      const record = queue.get(options.requestId);
+      if (!record) {
+        printResult({ state: 'fail', code: 'UNKNOWN_REVIEW_REQUEST', request_id: options.requestId });
+        process.exitCode = 1;
+        return;
+      }
+      if (record.manifest.consumer !== consumer) {
+        printResult({
+          state: 'fail', code: 'RECEIPT_CALLER_MISMATCH',
+          expected_consumer: record.manifest.consumer, actual_consumer: consumer,
+        });
+        process.exitCode = 1;
+        return;
+      }
+      const observedArtifacts = record.manifest.artifacts.map(artifact => {
+        const observedPath = isAbsolute(artifact.path)
+          ? artifact.path
+          : resolve(options.artifactRoot, artifact.path);
+        return { path: artifact.path, hash: hashFile(observedPath) };
+      });
+      const receipt = {
+        requestId: options.requestId,
+        consumer,
+        receivedAt: new Date().toISOString(),
+        observedArtifacts,
+      };
+      const accepted = queue.acceptConsumerReceipt(receipt);
+      if (!accepted.accepted) {
+        printResult({ state: 'fail', code: 'CONSUMER_RECEIPT_REJECTED', ...accepted });
+        process.exitCode = 1;
+        return;
+      }
+      printResult({
+        state: 'pass', code: 'CONSUMER_RECEIPT_RECORDED',
+        receipt, record: queue.get(options.requestId),
+      });
+    } catch (error) {
+      printResult({
+        state: 'unavailable', code: 'REVIEW_QUEUE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
+
+skillEvolutionCommand
+  .command('review-pending')
+  .description('List requests that still lack a consumer-authored receipt')
+  .requiredOption('--state-dir <path>', 'Explicit durable queue directory')
+  .option('--older-than-ms <ms>', 'Only reconcile requests older than this many milliseconds', '0')
+  .action((options: { stateDir: string; olderThanMs: string }) => {
+    try {
+      const olderThanMs = Number(options.olderThanMs);
+      if (!Number.isFinite(olderThanMs) || olderThanMs < 0) {
+        printResult({ state: 'fail', code: 'INVALID_RECONCILE_AGE', value: options.olderThanMs });
+        process.exitCode = 1;
+        return;
+      }
+      const queue = new PersistentReviewQueue(options.stateDir);
+      const pending = olderThanMs === 0
+        ? queue.pending()
+        : queue.reconcile(new Date(), olderThanMs);
+      printResult({ state: 'pass', code: 'PENDING_REVIEWS_READ', count: pending.length, pending });
+    } catch (error) {
+      printResult({
+        state: 'unavailable', code: 'REVIEW_QUEUE_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
 
 skillEvolutionCommand
   .command('structural-control')
