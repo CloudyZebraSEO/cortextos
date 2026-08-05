@@ -10,6 +10,7 @@ import {
   materializeCandidate,
   normalizeSkillFrontmatter,
   runExternalSkillValidator,
+  runStructuralSpecimenControl,
   validateSkillFile,
 } from '../skills/evolution/index.js';
 import type { SkillScoreObservation, TranscriptRuntime } from '../skills/evolution/types.js';
@@ -34,6 +35,31 @@ function readCursorOffset(stateDir: string): number {
 
 export const skillEvolutionCommand = new Command('skill-evolution')
   .description('Canonical skill evidence, discrimination, and candidate adapters');
+
+skillEvolutionCommand
+  .command('structural-control')
+  .description('Score the three ordered specimens and persist a discrimination artifact')
+  .requiredOption('--fixture-root <path>', 'Directory containing bad/near-miss/good specimen folders')
+  .requiredOption('--artifact <path>', 'Explicit output path for the durable run artifact')
+  .requiredOption('--evaluator-version <version>', 'Version recorded with every score vector')
+  .action((options: { fixtureRoot: string; artifact: string; evaluatorVersion: string }) => {
+    try {
+      const result = runStructuralSpecimenControl({
+        fixtureRoot: options.fixtureRoot,
+        artifactPath: options.artifact,
+        evaluatorVersion: options.evaluatorVersion,
+      });
+      printResult(result);
+      setFailureExit(result.state);
+    } catch (error) {
+      printResult({
+        state: 'unavailable',
+        code: 'STRUCTURAL_CONTROL_UNAVAILABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+    }
+  });
 
 skillEvolutionCommand
   .command('evidence')

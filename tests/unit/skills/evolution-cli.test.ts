@@ -70,6 +70,45 @@ describe('skill evolution real CLI boundary', () => {
     });
   });
 
+  it('persists a real three-specimen discrimination artifact through the CLI', () => {
+    const root = tempDir();
+    const artifact = join(root, 'structural-control.json');
+    const fixtures = join(ROOT, 'tests', 'fixtures', 'skill-specimens');
+
+    const result = runCli([
+      'structural-control', '--fixture-root', fixtures,
+      '--artifact', artifact, '--evaluator-version', 'structural-v1',
+    ]);
+
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout);
+    expect(output).toMatchObject({
+      state: 'pass', code: 'STRUCTURAL_CONTROL_PASSED',
+      evaluator: { id: 'deterministic-structural', version: 'structural-v1' },
+      ordering: {
+        state: 'pass',
+        observed: [
+          { specimen: 'bad', score: 8 },
+          { specimen: 'near-miss', score: 17 },
+          { specimen: 'good', score: 50 },
+        ],
+      },
+    });
+    expect(JSON.parse(readFileSync(artifact, 'utf8'))).toEqual(output);
+  });
+
+  it('reports an unavailable control loudly when fixture input cannot be read', () => {
+    const root = tempDir();
+    const result = runCli([
+      'structural-control', '--fixture-root', join(root, 'missing'),
+      '--artifact', join(root, 'never-written.json'), '--evaluator-version', 'structural-v1',
+    ]);
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      state: 'unavailable', code: 'STRUCTURAL_CONTROL_UNAVAILABLE',
+    });
+  });
+
   it('materializes and invokes the shipped validator through the real CLI', () => {
     const root = tempDir();
     const source = join(root, 'baseline.md');

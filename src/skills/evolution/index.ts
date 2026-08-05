@@ -12,4 +12,6 @@ export { normalizeTranscript, collectJsonlRecords } from './transcript.js';
 export { evaluateCandidate, evaluatePairedShift, runVersionedEvaluator } from './evaluator.js';
 export { runEvolutionCycle } from './cycle.js';
 export { PersistentReviewQueue } from './persistent-review-queue.js';
+export { scoreSkillStructure } from './structural-scorer.js';
+export { runStructuralSpecimenControl } from './structural-control.js';
 export type * from './types.js';

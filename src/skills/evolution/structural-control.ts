@@ -1,0 +1,96 @@
+import { createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import { join, resolve } from 'path';
+import { atomicWriteSync } from '../../utils/atomic.js';
+import {
+  SPECIMEN_ORDER,
+  assertLengthInversion,
+  judgeOrdering,
+  measure,
+  type GateState,
+  type SpecimenName,
+} from './specimen-control.js';
+import { scoreSkillStructure } from './structural-scorer.js';
+
+function sha256(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+export interface StructuralControlArtifact {
+  state: GateState;
+  code: string;
+  evaluator: { id: 'deterministic-structural'; version: string };
+  run_at: string;
+  fixture_root: string;
+  length_control: ReturnType<typeof assertLengthInversion>;
+  ordering: ReturnType<typeof judgeOrdering> | null;
+  specimens: Array<{
+    specimen: SpecimenName;
+    path: string;
+    hash: string;
+    metrics: ReturnType<typeof measure>;
+    score: ReturnType<typeof scoreSkillStructure>;
+  }>;
+  limitation: string;
+}
+
+export function runStructuralSpecimenControl(options: {
+  fixtureRoot: string;
+  artifactPath: string;
+  evaluatorVersion: string;
+  now?: Date;
+}): StructuralControlArtifact {
+  const fixtureRoot = resolve(options.fixtureRoot);
+  const contents = Object.fromEntries(SPECIMEN_ORDER.map(specimen => [
+    specimen,
+    readFileSync(join(fixtureRoot, specimen, 'SKILL.md'), 'utf8'),
+  ])) as Record<SpecimenName, string>;
+  const specimens = SPECIMEN_ORDER.map(specimen => {
+    const content = contents[specimen];
+    const path = join(fixtureRoot, specimen, 'SKILL.md');
+    return {
+      specimen,
+      path,
+      hash: sha256(content),
+      metrics: measure(content),
+      score: scoreSkillStructure(content),
+    };
+  });
+  const lengthControl = assertLengthInversion(contents);
+  const unreadable = specimens.filter(item => item.score.state !== 'pass');
+  const ordering = unreadable.length === 0
+    ? judgeOrdering(specimens.map(item => ({
+        specimen: item.specimen,
+        aggregateScore: item.score.aggregateScore,
+        sourceField: 'aggregate_score',
+      })))
+    : null;
+
+  let state: GateState;
+  let code: string;
+  if (!lengthControl.ok) {
+    state = 'fail';
+    code = 'LENGTH_INVERSION_BROKEN';
+  } else if (unreadable.length > 0) {
+    state = 'fail';
+    code = 'SPECIMEN_SCORING_FAILED';
+  } else {
+    state = ordering!.state;
+    code = ordering!.state === 'pass' ? 'STRUCTURAL_CONTROL_PASSED' : 'STRUCTURAL_CONTROL_FAILED';
+  }
+
+  const artifact: StructuralControlArtifact = {
+    state,
+    code,
+    evaluator: { id: 'deterministic-structural', version: options.evaluatorVersion },
+    run_at: (options.now ?? new Date()).toISOString(),
+    fixture_root: fixtureRoot,
+    length_control: lengthControl,
+    ordering,
+    specimens,
+    limitation:
+      'This establishes ordinal behaviour on three constructed specimens only; it does not establish absolute calibration or general semantic quality.',
+  };
+  atomicWriteSync(resolve(options.artifactPath), JSON.stringify(artifact, null, 2));
+  return artifact;
+}
