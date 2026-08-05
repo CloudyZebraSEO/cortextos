@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import {
   sendMessage, checkInbox, ackInbox, checkInboxHealth,
-  checkConsumerReceipt, formatConsumerReceipt,
+  checkConsumerReceipt, createConsumerReceiptToken, formatConsumerReceipt,
 } from '../bus/message.js';
 import { sweepOrphanLockTemps } from '../utils/lock.js';
 import { validateAgentName, validateTaskId } from '../utils/validate.js';
@@ -141,6 +141,13 @@ busCommand
     const paths = resolvePaths(env.agentName, env.instanceId, env.org);
     const messages = checkInbox(paths);
     console.log(JSON.stringify(messages));
+  });
+
+busCommand
+  .command('receipt-token')
+  .description('Generate an unpredictable token for a consumer receipt challenge')
+  .action(() => {
+    console.log(createConsumerReceiptToken());
   });
 
 busCommand

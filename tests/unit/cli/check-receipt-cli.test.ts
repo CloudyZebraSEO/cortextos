@@ -41,7 +41,10 @@ describe('check-receipt real CLI boundary', () => {
     const root = join(home, '.cortextos', 'receipt-test');
     mkdirSync(join(root, 'config'), { recursive: true });
     writeFileSync(join(root, 'config', 'bus-signing-key'), 'cli-test-signing-key');
-    const token = '0123456789abcdef0123456789abcdef';
+    const tokenResult = runCli(home, 'sender', ['receipt-token']);
+    expect(tokenResult.status, tokenResult.stderr).toBe(0);
+    const token = tokenResult.stdout.trim();
+    expect(token).toMatch(/^[a-f0-9]{32}$/);
 
     const sent = runCli(home, 'sender', [
       'send-message', 'receiver', 'normal', `receipt_token=${token}`,

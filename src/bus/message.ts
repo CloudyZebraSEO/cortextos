@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, renameSync, statSync, existsSync } from 'fs';
 import { join } from 'path';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import type { InboxMessage, Priority, BusPaths } from '../types/index.js';
 import { PRIORITY_MAP } from '../types/index.js';
 import { atomicWriteSync, ensureDir } from '../utils/atomic.js';
@@ -179,6 +179,10 @@ interface ConsumerReceiptBody {
 interface LocatedMessage {
   message: InboxMessage;
   location: ConsumerReceiptLocation;
+}
+
+export function createConsumerReceiptToken(): string {
+  return randomBytes(16).toString('hex');
 }
 
 export function formatConsumerReceipt(originalMessageId: string, token: string): string {
