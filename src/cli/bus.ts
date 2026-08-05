@@ -11,6 +11,7 @@ import { validateAgentName, validateTaskId } from '../utils/validate.js';
 import { createTask, updateTask, completeTask, claimTask, readTaskAudit, checkTaskDependencies, compactTasks, listTasks, checkStaleTasks, archiveTasks, checkHumanTasks } from '../bus/task.js';
 import { saveOutput } from '../bus/save-output.js';
 import { logEvent } from '../bus/event.js';
+import { readActivity } from '../bus/activity.js';
 import { updateHeartbeat, readAllHeartbeats } from '../bus/heartbeat.js';
 import { selfRestart, hardRestart, autoCommit, checkGoalStaleness, postActivity } from '../bus/system.js';
 import { createExperiment, runExperiment, evaluateExperiment, listExperiments, gatherContext, manageCycle, loadExperimentConfig } from '../bus/experiment.js';
@@ -141,6 +142,27 @@ busCommand
     const paths = resolvePaths(env.agentName, env.instanceId, env.org);
     const messages = checkInbox(paths);
     console.log(JSON.stringify(messages));
+  });
+
+busCommand
+  .command('read-activity')
+  .description('Read org-wide activity events across agents (non-consuming backup visibility layer)')
+  .option('--agent <name>', 'Restrict to one agent (defaults to every agent)')
+  .option('--since <iso>', 'Only events strictly newer than this ISO timestamp')
+  .option('--limit <n>', 'Max events, most recent first', '50')
+  .action((opts: { agent?: string; since?: string; limit?: string }) => {
+    const env = resolveEnv();
+    if (opts.agent) validateAgentName(opts.agent);
+    const limit = Number.parseInt(opts.limit ?? '50', 10);
+    if (!Number.isFinite(limit) || limit < 0) {
+      console.error('--limit must be a non-negative integer');
+      process.exit(1);
+    }
+    const paths = resolvePaths(env.agentName, env.instanceId, env.org);
+    const result = readActivity(paths.analyticsDir, {
+      agent: opts.agent, since: opts.since, limit,
+    });
+    console.log(JSON.stringify(result));
   });
 
 busCommand
