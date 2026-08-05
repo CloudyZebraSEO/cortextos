@@ -203,14 +203,15 @@ export function validateSkillFile(path: string): CandidateValidation {
   } catch (error) {
     return { state: 'unavailable', code: 'VALIDATOR_READ_FAILED', reason: String(error) };
   }
-  if (!content.startsWith('---\n')) {
+  const normalized = content.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) {
     return { state: 'fail', code: 'MISSING_FRONTMATTER', reason: 'SKILL.md must start with YAML frontmatter.' };
   }
-  const close = content.indexOf('\n---\n', 4);
+  const close = normalized.indexOf('\n---\n', 4);
   if (close < 0) {
     return { state: 'fail', code: 'MISSING_FRONTMATTER', reason: 'SKILL.md frontmatter is not closed.' };
   }
-  const frontmatter = content.slice(4, close);
+  const frontmatter = normalized.slice(4, close);
   if (!/^name:\s*\S+/m.test(frontmatter) || !/^description:\s*\S+/m.test(frontmatter)) {
     return {
       state: 'fail', code: 'INVALID_FRONTMATTER',

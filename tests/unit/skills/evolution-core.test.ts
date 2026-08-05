@@ -171,6 +171,13 @@ describe('skill evolution candidate workspace', () => {
       });
   });
 
+  it('validates a structurally valid CRLF skill instead of treating Windows newlines as missing frontmatter', () => {
+    const root = tempDir('skill-crlf-validator-');
+    const path = join(root, 'SKILL.md');
+    writeFileSync(path, baseline.replace(/\n/g, '\r\n'));
+    expect(validateSkillFile(path)).toMatchObject({ state: 'pass', code: 'VALID_SKILL' });
+  });
+
   it('invokes the shipped skill-creator validator and preserves its rejection reason', () => {
     const root = tempDir('skill-real-validator-');
     writeFileSync(join(root, 'SKILL.md'), `---\nname: bad_name\ndescription: Invalid name\n---\n`);
