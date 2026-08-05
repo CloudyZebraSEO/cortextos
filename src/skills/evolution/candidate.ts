@@ -151,8 +151,8 @@ function normalizeLineEndingsLike(baseline: string, candidate: string): string {
 }
 
 function unifiedDiff(baseline: string, candidate: string): string {
-  const before = baseline.replace(/\n$/, '').split('\n');
-  const after = candidate.replace(/\n$/, '').split('\n');
+  const before = baseline.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+  const after = candidate.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
   const output = [
     '--- baseline/SKILL.md',
     '+++ candidate/SKILL.md',
