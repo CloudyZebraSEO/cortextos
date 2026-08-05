@@ -241,6 +241,8 @@ cortextos bus submit-community-item <name> <type> "<description>"
 | Send photo | `cortextos bus send-telegram <chat_id> "<caption>" --image /path` |
 | Send to agent | `cortextos bus send-message <agent> <priority> '<msg>' [reply_to]` |
 | Check inbox | `cortextos bus check-inbox` |
+
+ **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Returns when non-consuming `peekInbox` ships.**
 | ACK message | `cortextos bus ack-inbox <msg_id>` |
 
 ### Logs

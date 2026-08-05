@@ -25,6 +25,8 @@ Full reference: `.claude/skills/comms/SKILL.md`
 
 ```bash
 cortextos bus check-inbox
+
+ **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Returns when non-consuming `peekInbox` ships.**
 ```
 
 For any messages returned: process and ACK each one:

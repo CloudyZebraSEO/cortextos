@@ -133,6 +133,58 @@ export function sendMessage(
  * Recovers stale inflight messages (>5 minutes old).
  * Identical to bash check-inbox.sh behavior.
  */
+/** What is waiting in the inbox, without touching it. */
+export interface InboxPeek {
+  count: number;
+  /** Message ids, oldest-first by filename sort (priority then timestamp). */
+  ids: string[];
+  /** Age of the oldest waiting message in ms, or null when the inbox is empty. */
+  oldestAgeMs: number | null;
+}
+
+/**
+ * NON-CONSUMING inbox read. Reports what is waiting; changes nothing.
+ *
+ * 🔴 `checkInbox` is NOT a peek — it renames every message it returns from `inbox/` into
+ * `inflight/`, which removes it from the queue the daemon injects from. Anything that only wants to
+ * OBSERVE the inbox must use this instead, or the act of looking destroys what it is looking at.
+ *
+ * Two callers need exactly this:
+ *  - the daemon, to record a HELD outcome when it declines to inject mid-turn (otherwise the most
+ *    likely explanation for a late message logs as "nothing happened");
+ *  - any agent-side status check, which previously had no non-destructive option.
+ *
+ * Deliberately takes no lock and never recovers stale inflight: an observer must not mutate.
+ */
+export function peekInbox(paths: BusPaths): InboxPeek {
+  const { inbox } = paths;
+  if (!existsSync(inbox)) return { count: 0, ids: [], oldestAgeMs: null };
+
+  let files: string[];
+  try {
+    files = readdirSync(inbox)
+      .filter(f => f.endsWith('.json') && !f.startsWith('.'))
+      .sort();
+  } catch {
+    return { count: 0, ids: [], oldestAgeMs: null };
+  }
+  if (files.length === 0) return { count: 0, ids: [], oldestAgeMs: null };
+
+  const now = Date.now();
+  let oldest: number | null = null;
+  const ids: string[] = [];
+  for (const file of files) {
+    ids.push(file.replace(/\.json$/, ''));
+    try {
+      const age = now - statSync(join(inbox, file)).mtimeMs;
+      if (oldest === null || age > oldest) oldest = age;
+    } catch {
+      // A file that vanished between readdir and stat is not an error — it was just delivered.
+    }
+  }
+  return { count: files.length, ids, oldestAgeMs: oldest };
+}
+
 export function checkInbox(paths: BusPaths): InboxMessage[] {
   const { inbox, inflight } = paths;
   ensureDir(inbox);

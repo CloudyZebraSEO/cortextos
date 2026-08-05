@@ -20,6 +20,8 @@ cortextos bus update-heartbeat "WORKING ON: <current task summary>"
 # 2. Check inbox for messages
 cortextos bus check-inbox
 
+ **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Returns when non-consuming `peekInbox` ships.**
+
 # 3. Log heartbeat event
 cortextos bus log-event heartbeat agent_heartbeat info \
   --meta "{\"agent\":\"$CTX_AGENT_NAME\",\"status\":\"active\"}"

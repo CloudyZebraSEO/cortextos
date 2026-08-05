@@ -46,6 +46,8 @@ triggers: ["nighttime mode", "overnight mode", "night mode", "overnight orchestr
 2. IF tasks are running:
    a. Check agent heartbeats: cortextos bus read-all-heartbeats
    b. Check inbox for completion reports: cortextos bus check-inbox
+
+ **🔴 SUSPENDED 2026-08-05 — `check-inbox` CONSUMES the queue (renames inbox→inflight, src/bus/message.ts:186) and the CLI shares the daemon path. Polling pulls messages out of the delivery queue. Messages arrive in real time; do not poll. Returns when non-consuming `peekInbox` ships.**
    c. Process completions, dispatch next tasks if queue has more
    d. GOTO step 1
 

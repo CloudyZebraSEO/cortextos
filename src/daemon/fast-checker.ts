@@ -4,7 +4,8 @@ import { join } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { hardRestart } from '../bus/system.js';
 import type { InboxMessage, BusPaths, TelegramMessage, TelegramCallbackQuery } from '../types/index.js';
-import { checkInbox, ackInbox } from '../bus/message.js';
+import { checkInbox, ackInbox, peekInbox } from '../bus/message.js';
+import { appendInjectLog, injectLogEntry } from './inject-log.js';
 import { updateApproval } from '../bus/approval.js';
 import { AgentProcess } from './agent-process.js';
 import type { TelegramAPI } from '../telegram/api.js';
@@ -445,7 +446,32 @@ export class FastChecker {
     // Pull inbox into this injection only when the plan allows it (agent idle). When we are
     // proceeding mid-turn for a user Telegram interrupt, inbox/cron stays queued (held, not
     // dropped) so background traffic never preempts the user's live turn.
-    const inboxMessages = plan.injectInbox ? checkInbox(this.paths) : [];
+    let inboxMessages: InboxMessage[];
+    if (plan.injectInbox) {
+      inboxMessages = checkInbox(this.paths);
+    } else {
+      inboxMessages = [];
+      // 🔴 THE INVISIBLE CASE. Declining to pull mid-turn is correct — background traffic must not
+      // preempt a live user turn — but it previously emitted NOTHING, so a message queued for hours
+      // was indistinguishable from a message that never existed. peekInbox is non-consuming: it
+      // reports what is waiting without removing it from the queue the daemon injects from.
+      const waiting = peekInbox(this.paths);
+      if (waiting.count > 0) {
+        appendInjectLog(
+          this.paths.logDir,
+          injectLogEntry(
+            'held',
+            {
+              messageIds: waiting.ids,
+              queuedCount: waiting.count,
+              oldestQueuedMs: waiting.oldestAgeMs,
+              detail: 'agent mid-turn; inbox not pulled (queued, not dropped)',
+            },
+            new Date(),
+          ),
+        );
+      }
+    }
 
     const pendingMessages: PendingInboundMessage[] = [];
     let hasTelegramMessage = false;
@@ -492,6 +518,23 @@ export class FastChecker {
           message: `injection threw: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
+      appendInjectLog(
+        this.paths.logDir,
+        injectLogEntry(
+          injected.ok ? 'injected' : injected.code === 'DEDUPED' ? 'deduped' : 'not_running',
+          {
+            messageIds: ackIds,
+            attemptId: trace.attemptId,
+            bytes: messageBlock.length,
+            // Recorded because ACK-on-DEDUPED means state advances without the content reaching
+            // the agent. That is the one outcome where a green-looking log line and a lost message
+            // are the same event, so it must be legible in the record rather than inferred.
+            detail: injected.ok ? undefined : injected.message,
+          },
+          new Date(),
+        ),
+      );
+
       if (injected.ok || injected.code === 'DEDUPED') {
         // ACK inbox messages
         for (const id of ackIds) {

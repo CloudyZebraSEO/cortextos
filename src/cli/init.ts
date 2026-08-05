@@ -200,7 +200,7 @@ export const initCommand = new Command('init')
               '- Agent-to-agent: `cortextos bus send-message <agent> <priority> "<text>"`',
               '- Telegram to user: `cortextos bus send-telegram <chat_id> "<text>"`',
               '- React to a Telegram message (single emoji ack, no verbal noise): `cortextos bus react-telegram <chat_id> <message_id> 👍`',
-              '- Check inbox: `cortextos bus check-inbox`',
+              '- Check inbox: SUSPENDED 2026-08-05 — `cortextos bus check-inbox` CONSUMES the queue (renames inbox->inflight) and shares the daemon path. Messages arrive in real time; do not poll.',
               '',
             ].join('\n');
             writeFileSync(systemMdPath, systemMd, 'utf-8');
