@@ -31,6 +31,7 @@ import { IPCClient } from '../daemon/ipc-server.js';
 import { TelegramAPI } from '../telegram/api.js';
 import { logOutboundMessage, cacheLastSent } from '../telegram/logging.js';
 import type { Priority, Task, TaskStatus, EventCategory, EventSeverity, ApprovalCategory, ApprovalStatus, OrgContext, CronDefinition } from '../types/index.js';
+import { skillEvolutionCommand } from './skill-evolution.js';
 
 /**
  * Check if the org requires deliverables and the task has none attached.
@@ -73,6 +74,8 @@ function checkDeliverableRequirement(taskId: string, frameworkRoot: string, org:
 
 export const busCommand = new Command('bus')
   .description('Bus commands for agent messaging, tasks, and events');
+
+busCommand.addCommand(skillEvolutionCommand);
 
 busCommand
   .command('send-message')

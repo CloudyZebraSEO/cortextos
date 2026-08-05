@@ -1,0 +1,94 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { createRequire } from 'module';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { homedir, tmpdir } from 'os';
+import { join } from 'path';
+import { spawnSync } from 'child_process';
+
+const ROOT = join(__dirname, '..', '..', '..');
+const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
+const entry = join(ROOT, 'src', 'cli', 'index.ts');
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'skill-evolution-cli-'));
+  dirs.push(dir);
+  return dir;
+}
+
+function runCli(args: string[]) {
+  return spawnSync(process.execPath, [tsxCli, entry, 'bus', 'skill-evolution', ...args], {
+    cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+  });
+}
+
+afterEach(() => {
+  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe('skill evolution real CLI boundary', () => {
+  it('collects exact evidence and commits the explicit cursor through the real CLI', () => {
+    const root = tempDir();
+    const transcript = join(root, 'transcript.jsonl');
+    const stateDir = join(root, 'state');
+    const records = [
+      { type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'call-1', name: 'Read',
+        input: { path: 'skills/memory/SKILL.md', expected_sha256: 'abc123' },
+      }] } },
+      { type: 'user', message: { content: [{
+        type: 'tool_result', tool_use_id: 'call-1', content: 'instructions',
+      }] } },
+    ];
+    writeFileSync(transcript, `${records.map(record => JSON.stringify(record)).join('\n')}\n`);
+
+    const result = runCli([
+      'evidence', '--runtime', 'claude', '--transcript', transcript,
+      '--target-path', 'skills/memory/SKILL.md', '--target-hash', 'abc123',
+      '--state-dir', stateDir, '--run-id', 'cli-run-1',
+    ]);
+
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout);
+    expect(output.evidence).toMatchObject({ state: 'pass', callId: 'call-1' });
+    expect(JSON.parse(readFileSync(join(stateDir, 'cursor.json'), 'utf8')).offset)
+      .toBe(Buffer.byteLength(readFileSync(transcript)));
+  });
+
+  it('returns nonzero when a same-day run is non-discriminating', () => {
+    const root = tempDir();
+    const observations = join(root, 'observations.json');
+    writeFileSync(observations, JSON.stringify([
+      { skill: 'heartbeat', state: 'pass', vector: { trigger: 10, output: 7 } },
+      { skill: 'memory', state: 'pass', vector: { trigger: 10, output: 7 } },
+    ]));
+
+    const result = runCli(['discriminate', '--observations', observations]);
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      state: 'fail', code: 'NON_DISCRIMINATING_RUN',
+    });
+  });
+
+  it('materializes and invokes the shipped validator through the real CLI', () => {
+    const root = tempDir();
+    const source = join(root, 'baseline.md');
+    const candidate = join(root, 'candidate.md');
+    const workspace = join(root, 'workspace');
+    const validator = join(
+      homedir(), '.codex', 'skills', '.system', 'skill-creator', 'scripts', 'quick_validate.py',
+    );
+    writeFileSync(source, `---\nname: example\ndescription: Baseline\n---\n\n# Baseline\n`);
+    writeFileSync(candidate, `---\nname: example\ndescription: Improved\n---\n\n# Improved\n`);
+
+    const result = runCli([
+      'materialize', '--source', source, '--candidate', candidate,
+      '--workspace', workspace, '--validator', validator,
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      state: 'pass', code: 'CANDIDATE_MATERIALIZED',
+      validation: { state: 'pass', code: 'EXTERNAL_VALIDATION_PASSED' },
+    });
+  });
+});
