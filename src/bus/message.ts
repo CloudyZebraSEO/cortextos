@@ -408,10 +408,28 @@ export function checkConsumerReceipt(
 /** What is waiting in the inbox, without touching it. */
 export interface InboxPeek {
   count: number;
-  /** Message ids, oldest-first by filename sort (priority then timestamp). */
+  /**
+   * Message ids as they appear in `msg.id` — the SAME identity `checkInbox` reports and the
+   * inject log records for `injected`. Read from file CONTENT, never derived from the filename.
+   *
+   * 🔴 The filename is `{priority}-{epochMs}-from-{sender}-{rand}.json`, so its stem
+   * (`2-1785954154532-from-sender-e0ft3`) is NOT the message id (`1785954154532-sender-e0ft3`).
+   * An earlier version returned the stem under this field name. Nothing threw: `held` entries
+   * would simply never have correlated with `injected` entries, and the one cross-outcome
+   * question worth asking — "was this message held before it arrived?" — would have returned
+   * no matches while looking like a clean negative.
+   *
+   * Ordered oldest-first by filename sort (priority, then timestamp).
+   */
   ids: string[];
   /** Age of the oldest waiting message in ms, or null when the inbox is empty. */
   oldestAgeMs: number | null;
+  /**
+   * Files counted in `count` whose id could not be read (absent, unparseable, or no `id`).
+   * Surfaced rather than swallowed so `ids.length < count` is explained by a number instead of
+   * being a silent discrepancy a caller has to notice on its own.
+   */
+  unreadable: number;
 }
 
 /**
@@ -430,7 +448,8 @@ export interface InboxPeek {
  */
 export function peekInbox(paths: BusPaths): InboxPeek {
   const { inbox } = paths;
-  if (!existsSync(inbox)) return { count: 0, ids: [], oldestAgeMs: null };
+  const empty: InboxPeek = { count: 0, ids: [], oldestAgeMs: null, unreadable: 0 };
+  if (!existsSync(inbox)) return empty;
 
   let files: string[];
   try {
@@ -438,23 +457,36 @@ export function peekInbox(paths: BusPaths): InboxPeek {
       .filter(f => f.endsWith('.json') && !f.startsWith('.'))
       .sort();
   } catch {
-    return { count: 0, ids: [], oldestAgeMs: null };
+    return empty;
   }
-  if (files.length === 0) return { count: 0, ids: [], oldestAgeMs: null };
+  if (files.length === 0) return empty;
 
   const now = Date.now();
   let oldest: number | null = null;
+  let unreadable = 0;
   const ids: string[] = [];
   for (const file of files) {
-    ids.push(file.replace(/\.json$/, ''));
+    const srcPath = join(inbox, file);
+    // Read the id from CONTENT. The filename embeds priority and a `from-` segment, so its stem
+    // is not the message id — and every consumer of this field correlates against `msg.id`.
     try {
-      const age = now - statSync(join(inbox, file)).mtimeMs;
+      const parsed = JSON.parse(readFileSync(srcPath, 'utf-8')) as Partial<InboxMessage>;
+      if (typeof parsed?.id === 'string' && parsed.id.length > 0) ids.push(parsed.id);
+      else unreadable += 1;
+    } catch {
+      // Unreadable or malformed: it still occupies the queue, so it still counts toward depth.
+      // Reading is the only mutation-free way to get the id; failing to read is not a reason to
+      // under-report how much is waiting.
+      unreadable += 1;
+    }
+    try {
+      const age = now - statSync(srcPath).mtimeMs;
       if (oldest === null || age > oldest) oldest = age;
     } catch {
       // A file that vanished between readdir and stat is not an error — it was just delivered.
     }
   }
-  return { count: files.length, ids, oldestAgeMs: oldest };
+  return { count: files.length, ids, oldestAgeMs: oldest, unreadable };
 }
 
 export function checkInbox(paths: BusPaths): InboxMessage[] {

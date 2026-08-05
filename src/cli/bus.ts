@@ -3,7 +3,7 @@ import { spawnSync, execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import {
-  sendMessage, checkInbox, ackInbox, checkInboxHealth,
+  sendMessage, checkInbox, peekInbox, ackInbox, checkInboxHealth,
   checkConsumerReceipt, createConsumerReceiptToken, formatConsumerReceipt,
 } from '../bus/message.js';
 import { sweepOrphanLockTemps } from '../utils/lock.js';
@@ -141,6 +141,25 @@ busCommand
     const paths = resolvePaths(env.agentName, env.instanceId, env.org);
     const messages = checkInbox(paths);
     console.log(JSON.stringify(messages));
+  });
+
+busCommand
+  .command('peek-inbox')
+  .description('Read inbox depth WITHOUT consuming it (safe replacement for check-inbox)')
+  .option('--agent <name>', 'Peek another agent\'s inbox (defaults to self)')
+  .action((opts: { agent?: string }) => {
+    const env = resolveEnv();
+    const target = opts.agent ?? env.agentName;
+    validateAgentName(target);
+    const paths = resolvePaths(target, env.instanceId, env.org);
+    const peek = peekInbox(paths);
+    // `note` travels with every result so the non-consuming guarantee cannot drift away
+    // from the output the way a docs-only claim does.
+    console.log(JSON.stringify({
+      agent: target,
+      ...peek,
+      note: 'Non-consuming: messages remain queued for daemon delivery. This is a depth probe, not a read.',
+    }));
   });
 
 busCommand
