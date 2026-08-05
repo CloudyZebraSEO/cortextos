@@ -75,4 +75,15 @@ describe('check-receipt real CLI boundary', () => {
     expect(readdirSync(senderInbox)).toEqual(before);
     expect(existsSync(join(root, 'inflight', 'sender'))).toBe(false);
   });
+
+  it('fails before scanning when the operator omits the challenge token', () => {
+    const home = mkdtempSync(join(tmpdir(), 'receipt-cli-home-'));
+    homes.push(home);
+    const checked = runCli(home, 'sender', [
+      'check-receipt', 'receiver', 'message-without-token',
+    ]);
+    expect(checked.status).toBe(1);
+    expect(checked.stderr).toContain("required option '--token <token>' not specified");
+    expect(existsSync(join(home, '.cortextos', 'receipt-test', 'inflight', 'sender'))).toBe(false);
+  });
 });
