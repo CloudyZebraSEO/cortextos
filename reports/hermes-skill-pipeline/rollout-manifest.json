@@ -1,0 +1,29 @@
+{
+  "protocol_version": "2.0.0",
+  "build_fingerprint": "hermes-skill-evolution-v2-2026-08-05",
+  "target": "all functioning agents",
+  "excluded": ["designer", "viral"],
+  "templates": [
+    "agent",
+    "agent-codex",
+    "analyst",
+    "orchestrator"
+  ],
+  "agents": [
+    { "agent": "aurex", "template": "orchestrator", "schedule": "10 6 * * *" },
+    { "agent": "scout", "template": "agent", "schedule": "20 6 * * *" },
+    { "agent": "oracle", "template": "analyst", "schedule": "30 6 * * *" },
+    { "agent": "atlas", "template": "agent", "schedule": "40 6 * * *" },
+    { "agent": "scribe", "template": "agent", "schedule": "50 6 * * *" },
+    { "agent": "codex", "template": "agent-codex", "schedule": "55 6 * * *" }
+  ],
+  "cron": {
+    "name": "skill-evolution-daily",
+    "prompt": "Read .claude/skills/skill-evolution/SKILL.md and run the complete daily skill evolution cycle. A build mismatch, unavailable control, inconclusive comparison, or identical score vectors blocks candidate creation and must be reported.",
+    "enabled": true
+  },
+  "acceptance": {
+    "configured": "6/6 exact named agents",
+    "executed": "requires one fingerprinted run artifact from each named agent; configuration alone is not adoption"
+  }
+}
