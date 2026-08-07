@@ -7,11 +7,29 @@ const AGENT_NAME_REGEX = /^[a-z0-9_-]+$/;
 // rest of the codebase's identifier convention — while rejecting path
 // separators and dots so a task id can never traverse out of the task tree.
 const TASK_ID_REGEX = /^[a-z0-9_-]+$/;
+const APPROVAL_ID_REGEX = /^approval_[a-zA-Z0-9_-]+$/;
+const EXPERIMENT_ID_REGEX = /^exp_[a-zA-Z0-9_-]+$/;
 
 export function validateTaskId(taskId: string): void {
   if (!taskId || !TASK_ID_REGEX.test(taskId)) {
     throw new Error(
       `Invalid task id '${taskId}'. Must contain only letters, numbers, underscores, and hyphens.`
+    );
+  }
+}
+
+export function validateApprovalId(approvalId: string): void {
+  if (!approvalId || !APPROVAL_ID_REGEX.test(approvalId)) {
+    throw new Error(
+      `Invalid approval id '${approvalId}'. Must start with approval_ and contain only letters, numbers, underscores, and hyphens.`
+    );
+  }
+}
+
+export function validateExperimentId(experimentId: string): void {
+  if (!experimentId || !EXPERIMENT_ID_REGEX.test(experimentId)) {
+    throw new Error(
+      `Invalid experiment id '${experimentId}'. Must start with exp_ and contain only letters, numbers, underscores, and hyphens.`
     );
   }
 }

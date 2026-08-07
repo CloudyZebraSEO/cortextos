@@ -135,6 +135,7 @@ Agent secrets: `orgs/{org}/agents/{agent}/.env`
 |---|---|
 | `create-experiment <metric> "<hypothesis>"` | Propose a new experiment |
 | `run-experiment <id> [description]` | Start running a proposed experiment |
+| `reject-experiment <id> --approval-id <id> [--agent A]` | Terminally reject a proposed experiment from its resolved approval |
 | `evaluate-experiment <id> <value>` | Score a running experiment |
 | `list-experiments [--agent A] [--status S]` | List experiments |
 | `gather-context [--agent A] [--format json\|markdown]` | Collect experiment context |

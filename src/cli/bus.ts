@@ -14,10 +14,10 @@ import { logEvent } from '../bus/event.js';
 import { readActivity } from '../bus/activity.js';
 import { updateHeartbeat, readAllHeartbeats } from '../bus/heartbeat.js';
 import { selfRestart, hardRestart, autoCommit, checkGoalStaleness, postActivity } from '../bus/system.js';
-import { createExperiment, runExperiment, evaluateExperiment, listExperiments, gatherContext, manageCycle, loadExperimentConfig } from '../bus/experiment.js';
+import { createExperiment, runExperiment, evaluateExperiment, rejectExperiment, listExperiments, gatherContext, manageCycle, loadExperimentConfig } from '../bus/experiment.js';
 import { browseCatalog, installCommunityItem, prepareSubmission, submitCommunityItem } from '../bus/catalog.js';
 import { collectMetrics, parseUsageOutput, storeUsageData, checkUpstream, collectTelegramCommands, registerTelegramCommands } from '../bus/metrics.js';
-import { createApproval, updateApproval } from '../bus/approval.js';
+import { createApproval, updateApproval, loadResolvedApproval } from '../bus/approval.js';
 import { createReminder, listReminders, ackReminder, pruneReminders } from '../bus/reminders.js';
 import { updateCronFire, parseDurationMs, readCronState } from '../bus/cron-state.js';
 import { addCron, removeCron, readCrons, updateCron as updateCronDef, getCronByName, getExecutionLog } from '../bus/crons.js';
@@ -868,6 +868,29 @@ busCommand
     const env = resolveEnv();
     const agentDir = env.agentDir || process.cwd();
     const experiment = runExperiment(agentDir, id, description);
+    console.log(JSON.stringify(experiment, null, 2));
+  });
+
+busCommand
+  .command('reject-experiment')
+  .description('Terminally reject a proposed experiment using a resolved approval')
+  .argument('<id>', 'Experiment ID')
+  .requiredOption('--approval-id <id>', 'Resolved rejection approval ID')
+  .option('--agent <name>', 'Target agent (defaults to caller)')
+  .action((id: string, opts: { approvalId: string; agent?: string }) => {
+    const env = resolveEnv();
+    const targetAgent = opts.agent || env.agentName;
+    validateAgentName(targetAgent);
+    const paths = resolvePaths(env.agentName, env.instanceId, env.org);
+    const approval = loadResolvedApproval(paths, opts.approvalId);
+    const agentDir = opts.agent && env.frameworkRoot
+      ? join(env.frameworkRoot, 'orgs', env.org, 'agents', targetAgent)
+      : (env.agentDir || process.cwd());
+    const experiment = rejectExperiment(agentDir, id, {
+      approval,
+      targetAgent,
+      targetOrg: env.org,
+    });
     console.log(JSON.stringify(experiment, null, 2));
   });
 

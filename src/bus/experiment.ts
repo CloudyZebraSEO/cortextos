@@ -2,6 +2,8 @@ import { readdirSync, readFileSync, existsSync, appendFileSync, unlinkSync } fro
 import { join } from 'path';
 import { atomicWriteSync, ensureDir } from '../utils/atomic.js';
 import { randomString } from '../utils/random.js';
+import { validateAgentName, validateApprovalId, validateExperimentId, validateOrgName } from '../utils/validate.js';
+import type { Approval } from '../types/index.js';
 
 // --- Types ---
 
@@ -14,7 +16,7 @@ export interface Experiment {
   direction: 'higher' | 'lower';
   window: string;
   measurement: string;
-  status: 'proposed' | 'running' | 'completed';
+  status: 'proposed' | 'running' | 'completed' | 'rejected';
   baseline_value: number;
   result_value: number | null;
   decision: 'keep' | 'discard' | null;
@@ -25,6 +27,9 @@ export interface Experiment {
   started_at: string | null;
   completed_at: string | null;
   changes_description: string | null;
+  approval_id?: string;
+  rejected_at?: string;
+  rejection_reason?: string;
 }
 
 export interface ExperimentCreateOptions {
@@ -39,6 +44,12 @@ export interface ExperimentEvaluateOptions {
   learning?: string;
   score?: number;
   justification?: string;
+}
+
+export interface ExperimentRejectOptions {
+  approval: Approval;
+  targetAgent: string;
+  targetOrg: string;
 }
 
 export interface ExperimentFilters {
@@ -244,6 +255,92 @@ export function runExperiment(
   ensureDir(activeDir);
   atomicWriteSync(join(activeDir, 'active.json'), JSON.stringify(experiment, null, 2));
 
+  return experiment;
+}
+
+/**
+ * Terminally reject a proposed experiment using an operational resolved
+ * approval record. The approval is a binding record under the honest-fleet
+ * model, not cryptographic proof of a human decision or resolver identity.
+ */
+export function rejectExperiment(
+  agentDir: string,
+  experimentId: string,
+  options: ExperimentRejectOptions,
+): Experiment {
+  validateExperimentId(experimentId);
+  validateApprovalId(options.approval.id);
+  validateAgentName(options.targetAgent);
+  validateOrgName(options.targetOrg);
+
+  const experiment = loadExperiment(agentDir, experimentId);
+  const approval = options.approval;
+
+  if (approval.status !== 'rejected') {
+    throw new Error(
+      `Approval ${approval.id} has status '${approval.status}', expected 'rejected'`,
+    );
+  }
+  if (approval.org !== options.targetOrg) {
+    throw new Error(
+      `Approval ${approval.id} org '${approval.org}' does not match target org '${options.targetOrg}'`,
+    );
+  }
+  if (approval.requesting_agent !== options.targetAgent) {
+    throw new Error(
+      `Approval ${approval.id} requesting agent '${approval.requesting_agent}' does not match target agent '${options.targetAgent}'`,
+    );
+  }
+  if (experiment.agent !== options.targetAgent) {
+    throw new Error(
+      `Experiment ${experimentId} agent '${experiment.agent}' does not match target agent '${options.targetAgent}'`,
+    );
+  }
+
+  const bindings = approval.description
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('Experiment ID:'))
+    .map((line) => line.slice('Experiment ID:'.length).trim());
+  if (bindings.length === 0) {
+    throw new Error(`Approval ${approval.id} is missing Experiment ID binding`);
+  }
+  if (bindings.length > 1) {
+    throw new Error(`Approval ${approval.id} contains multiple Experiment ID bindings`);
+  }
+  if (bindings[0] !== experimentId) {
+    throw new Error(
+      `Approval ${approval.id} Experiment ID '${bindings[0]}' does not match '${experimentId}'`,
+    );
+  }
+
+  const rejectionReason = approval.resolved_by?.trim();
+  if (!rejectionReason) {
+    throw new Error(`Approval ${approval.id} has no rejection reason`);
+  }
+  if (!approval.resolved_at || Number.isNaN(Date.parse(approval.resolved_at))) {
+    throw new Error(`Approval ${approval.id} has invalid resolved_at`);
+  }
+
+  if (experiment.status === 'rejected') {
+    const exactRetry =
+      experiment.approval_id === approval.id &&
+      experiment.rejected_at === approval.resolved_at &&
+      experiment.rejection_reason === rejectionReason;
+    if (!exactRetry) {
+      throw new Error(`Experiment ${experimentId} rejection conflicts with existing provenance`);
+    }
+    return experiment;
+  }
+
+  if (experiment.status !== 'proposed') {
+    throw new Error(`Experiment ${experimentId} is '${experiment.status}', expected 'proposed'`);
+  }
+
+  experiment.status = 'rejected';
+  experiment.approval_id = approval.id;
+  experiment.rejected_at = approval.resolved_at;
+  experiment.rejection_reason = rejectionReason;
+  saveExperiment(agentDir, experiment);
   return experiment;
 }
 
