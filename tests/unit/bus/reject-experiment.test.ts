@@ -9,7 +9,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadResolvedApproval } from '../../../src/bus/approval';
 import {
   gatherContext,
@@ -22,11 +22,36 @@ import type { Approval, BusPaths } from '../../../src/types';
 const EXPERIMENT_ID = 'exp_1782561924_abcde';
 const APPROVAL_ID = 'approval_1782561924_abcde';
 const RESOLVED_AT = '2026-06-27T17:29:39Z';
+const APPLIED_AT = '2026-08-07T13:30:00.365Z';
+const LATER_APPLIED_AT = '2026-08-07T14:30:00.365Z';
+const SKEWED_APPLIED_AT = '2026-06-27T17:00:00.000Z';
 const REASON = 'Proposal rejected by the operating review.';
+const RealDate = Date;
 
 let root: string;
 let agentDir: string;
 let paths: BusPaths;
+let dateConstructorCalls: number;
+
+function stubLocalClock(iso: string): void {
+  const fixedMs = RealDate.parse(iso);
+  class StubDate extends RealDate {
+    constructor(value?: string | number) {
+      if (arguments.length === 0) {
+        dateConstructorCalls += 1;
+        super(fixedMs);
+      } else {
+        super(value!);
+      }
+    }
+
+    static override now(): number {
+      return fixedMs;
+    }
+  }
+  vi.stubGlobal('Date', StubDate as DateConstructor);
+  expect(Date.parse(RESOLVED_AT)).toBe(RealDate.parse(RESOLVED_AT));
+}
 
 function mkPaths(ctxRoot: string): BusPaths {
   return {
@@ -109,12 +134,14 @@ function reject(approval = rejectedApproval()): Experiment {
 }
 
 beforeEach(() => {
+  dateConstructorCalls = 0;
   root = mkdtempSync(join(tmpdir(), 'cortextos-reject-experiment-'));
   agentDir = join(root, 'framework', 'orgs', 'aunnix', 'agents', 'scout');
   paths = mkPaths(join(root, 'runtime'));
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   rmSync(root, { recursive: true, force: true });
   expect(existsSync(root)).toBe(false);
 });
@@ -149,6 +176,7 @@ describe('loadResolvedApproval', () => {
 
 describe('rejectExperiment', () => {
   it('atomically transitions proposed to rejected with approval-derived provenance only', () => {
+    stubLocalClock(APPLIED_AT);
     const original = proposedExperiment();
     writeExperiment(original);
 
@@ -161,8 +189,10 @@ describe('rejectExperiment', () => {
       status: 'rejected',
       approval_id: APPROVAL_ID,
       rejected_at: RESOLVED_AT,
+      rejection_applied_at: APPLIED_AT,
       rejection_reason: REASON,
     });
+    expect(dateConstructorCalls).toBe(1);
     expect(persisted.result_value).toBeNull();
     expect(persisted.decision).toBeNull();
     expect(persisted.started_at).toBeNull();
@@ -188,17 +218,60 @@ describe('rejectExperiment', () => {
   });
 
   it('makes an exact retry a no-write idempotent read', () => {
+    stubLocalClock(APPLIED_AT);
     writeExperiment();
     const first = reject();
     const bytes = readFileSync(historyPath(), 'utf-8');
-    const mtime = statSync(historyPath()).mtimeMs;
+    const beforeStat = statSync(historyPath());
+    expect(beforeStat.ino).not.toBe(0);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    dateConstructorCalls = 0;
+    stubLocalClock(LATER_APPLIED_AT);
 
     const second = reject();
 
     expect(second).toEqual(first);
+    expect(second.rejection_applied_at).toBe(APPLIED_AT);
+    expect(dateConstructorCalls).toBe(0);
     expect(readFileSync(historyPath(), 'utf-8')).toBe(bytes);
-    expect(statSync(historyPath()).mtimeMs).toBe(mtime);
+    const afterStat = statSync(historyPath());
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(afterStat.ino).toBe(beforeStat.ino);
+  });
+
+  it('accepts a legacy exact retry without backfilling application time or writing', () => {
+    writeExperiment(
+      proposedExperiment({
+        status: 'rejected',
+        approval_id: APPROVAL_ID,
+        rejected_at: RESOLVED_AT,
+        rejection_reason: REASON,
+      }),
+    );
+    const bytes = readFileSync(historyPath(), 'utf-8');
+    const beforeStat = statSync(historyPath());
+    expect(beforeStat.ino).not.toBe(0);
+    stubLocalClock(LATER_APPLIED_AT);
+
+    const retried = reject();
+
+    expect(retried.rejection_applied_at).toBeUndefined();
+    expect(dateConstructorCalls).toBe(0);
+    expect(readFileSync(historyPath(), 'utf-8')).toBe(bytes);
+    const afterStat = statSync(historyPath());
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(afterStat.ino).toBe(beforeStat.ino);
+  });
+
+  it('preserves clock skew instead of fabricating monotonic timestamp order', () => {
+    stubLocalClock(SKEWED_APPLIED_AT);
+    writeExperiment();
+
+    const rejected = reject();
+
+    expect(Date.parse(rejected.rejection_applied_at!)).toBeLessThan(Date.parse(rejected.rejected_at!));
+    expect(rejected.rejection_applied_at).toBe(SKEWED_APPLIED_AT);
+    expect(rejected.rejected_at).toBe(RESOLVED_AT);
   });
 
   it('rejects conflicting retry, running, completed, and unknown states without writes', () => {
@@ -265,6 +338,7 @@ describe('rejectExperiment', () => {
     const rejectedRows = listExperiments(agentDir, { status: 'rejected' });
     expect(rejectedRows).toHaveLength(1);
     expect(rejectedRows[0].id).toBe(EXPERIMENT_ID);
+    expect(rejectedRows[0].rejection_applied_at).toBeDefined();
 
     const context = gatherContext(agentDir, 'scout');
     expect(context.total_experiments).toBe(1);

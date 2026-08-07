@@ -67,6 +67,14 @@ cortextos bus send-telegram $CTX_TELEGRAM_CHAT_ID "Approval needed to run experi
 # Block until approved, then continue to Step 5
 ```
 
+If the approval is rejected, do not proceed to Step 5 and do not record a measured discard. Persist the proposal's terminal audit state from the resolved approval:
+```bash
+cortextos bus reject-experiment <experiment_id> --approval-id <approval_id>
+```
+The resolved rejection must include a nonempty resolution note or the command fails closed. The approval schema currently stores that free-text note in `resolved_by` despite the identity-shaped field name; no current test can distinguish a note from a future identity value, so this is an accepted latent hazard rather than an authorization control.
+
+This records an operational rejection reason while leaving experimental result and decision fields null. `rejected_at` preserves the approval record's decision timestamp. `rejection_applied_at` is the local process-clock time on the machine that executed the command; it is not proof of who acted, when a human acted, non-repudiation, or clock correctness. Cross-machine skew means timestamp ordering is not guaranteed. The application-time field is permanently optional for legacy rejected rows, not pending backfill, and exact retries never populate or rewrite it. It is visible in JSON audit output; semantic aggregation and alerting are deferred. Approval attribution follows the fleet trust model; it is not cryptographic human attestation.
+
 ### Step 5: Make Changes and Run
 Apply your hypothesized changes to the surface file. Then:
 ```bash

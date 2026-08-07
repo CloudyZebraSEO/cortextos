@@ -116,7 +116,11 @@ describe('bus reject-experiment', () => {
     const output = JSON.parse(result.stdout);
     expect(output.status).toBe('rejected');
     expect(output.approval_id).toBe(APPROVAL_ID);
-    expect(JSON.parse(readFileSync(experimentFile, 'utf-8')).status).toBe('rejected');
+    expect(typeof output.rejection_applied_at).toBe('string');
+    expect(Number.isNaN(Date.parse(output.rejection_applied_at))).toBe(false);
+    const persisted = JSON.parse(readFileSync(experimentFile, 'utf-8'));
+    expect(persisted.status).toBe('rejected');
+    expect(persisted.rejection_applied_at).toBe(output.rejection_applied_at);
   });
 
   it('requires --approval-id before touching experiment state', () => {
