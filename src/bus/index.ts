@@ -5,7 +5,7 @@ export { sendMessage, checkInbox, ackInbox } from './message.js';
 export { createTask, updateTask, completeTask, listTasks } from './task.js';
 export { logEvent } from './event.js';
 export { updateHeartbeat, readAllHeartbeats } from './heartbeat.js';
-export { createApproval, updateApproval, listPendingApprovals } from './approval.js';
+export { createApproval, updateApproval, listPendingApprovals, loadResolvedApproval } from './approval.js';
 export {
   selfRestart,
   autoCommit,
@@ -19,12 +19,14 @@ export {
   createExperiment,
   runExperiment,
   evaluateExperiment,
+  rejectExperiment,
   listExperiments,
   gatherContext,
   manageCycle,
   type Experiment,
   type ExperimentCreateOptions,
   type ExperimentEvaluateOptions,
+  type ExperimentRejectOptions,
   type ExperimentFilters,
   type GatherContextOptions,
   type ExperimentContext,

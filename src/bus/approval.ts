@@ -4,7 +4,7 @@ import type { Approval, ApprovalCategory, ApprovalStatus, BusPaths } from '../ty
 import { atomicWriteSync, ensureDir } from '../utils/atomic.js';
 import { parseEnvFile } from '../utils/env.js';
 import { randomString } from '../utils/random.js';
-import { validateApprovalCategory } from '../utils/validate.js';
+import { validateApprovalCategory, validateApprovalId } from '../utils/validate.js';
 import { TelegramAPI } from '../telegram/api.js';
 import { sendMessage } from './message.js';
 import { postActivity } from './system.js';
@@ -267,6 +267,44 @@ export function updateApproval(
   } catch (err) {
     throw new Error(`Approval ${approvalId} not found: ${err}`);
   }
+}
+
+/**
+ * Load an immutable resolved approval through a validated, path-safe boundary.
+ * This establishes operational record provenance under the fleet trust model;
+ * it does not authenticate who caused the approval to be resolved.
+ */
+export function loadResolvedApproval(paths: BusPaths, approvalId: string): Approval {
+  validateApprovalId(approvalId);
+  const filePath = join(paths.approvalDir, 'resolved', `${approvalId}.json`);
+  if (!existsSync(filePath)) {
+    throw new Error(`Resolved approval ${approvalId} not found`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as unknown;
+  } catch (err) {
+    throw new Error(`Resolved approval ${approvalId} contains invalid JSON: ${err}`);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Resolved approval ${approvalId} is not an approval object`);
+  }
+  const record = parsed as Partial<Approval>;
+  for (const field of ['id', 'requesting_agent', 'org', 'status', 'description'] as const) {
+    if (typeof record[field] !== 'string') {
+      throw new Error(`Resolved approval ${approvalId} has missing or invalid ${field}`);
+    }
+  }
+  const approval = record as Approval;
+
+  if (approval.id !== approvalId) {
+    throw new Error(
+      `Resolved approval record id '${approval.id}' does not match requested id '${approvalId}'`,
+    );
+  }
+  return approval;
 }
 
 /**

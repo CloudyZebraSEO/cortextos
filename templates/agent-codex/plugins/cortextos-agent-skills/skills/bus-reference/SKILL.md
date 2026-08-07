@@ -380,6 +380,14 @@ Start running a proposed experiment.
 cortextos bus run-experiment <experiment_id> [changes_description]
 ```
 
+### reject-experiment
+Terminally reject a proposed experiment using its immutable resolved rejection approval.
+The approval supplies operational binding and the rejection reason under the honest-fleet model; it is not cryptographic proof of who resolved it.
+
+```bash
+cortextos bus reject-experiment <experiment_id> --approval-id <approval_id> [--agent <name>]
+```
+
 ### evaluate-experiment
 Evaluate a running experiment and decide keep/discard.
 
