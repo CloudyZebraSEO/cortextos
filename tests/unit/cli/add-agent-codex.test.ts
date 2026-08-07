@@ -117,7 +117,7 @@ describe('PR-02: add-agent --runtime codex-app-server', () => {
     expect(cfg.agent_name).toBe('codex-cfg');
   });
 
-  it('copies the 25 codex skills into plugins/cortextos-agent-skills/skills', async () => {
+  it('copies every codex template skill into plugins/cortextos-agent-skills/skills', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -134,7 +134,31 @@ describe('PR-02: add-agent --runtime codex-app-server', () => {
     const skills = readdirSync(skillsDir, { withFileTypes: true })
       .filter(d => d.isDirectory())
       .map(d => d.name);
-    expect(skills.length).toBe(25);
+    // DERIVE the expectation from the template that is actually being copied,
+    // rather than pinning a literal count. A hardcoded number asserts "the set
+    // has not changed", but the property under test is "add-agent copies the
+    // WHOLE set" — and the set legitimately grows. This assertion has now drifted
+    // three times (23 -> 24 three-brain -> 25 skill-optimizer -> 26
+    // skill-evolution via 1d1e536), failing the suite each time on a correct
+    // change. Comparing sets keeps the real guarantee: a DROPPED or RENAMED skill
+    // still fails, while an added one does not.
+    const templateSkillsDir = join(
+      __dirname, '..', '..', '..', 'templates', 'agent-codex',
+      'plugins', 'cortextos-agent-skills', 'skills',
+    );
+    const expectedSkills = readdirSync(templateSkillsDir, { withFileTypes: true })
+      .filter(d => d.isDirectory())
+      .map(d => d.name);
+    // Set equality alone would be HALF-BLIND: both sides read the same template,
+    // so deleting a skill from the template moves both sets together and passes.
+    // Verified by hiding `comms` — set equality passed and only the by-name pin
+    // below caught it. The old literal count DID catch that case, so replacing it
+    // with set equality silently traded one protection for another.
+    // A MONOTONE FLOOR restores it without reintroducing the drift: adding a
+    // skill still passes, removing one fails. Raise it only when the drop is
+    // deliberate.
+    expect(expectedSkills.length).toBeGreaterThanOrEqual(26);
+    expect([...skills].sort()).toEqual([...expectedSkills].sort());
     // Spot check: comms is the skill that teaches the Telegram reply pattern.
     expect(skills).toContain('comms');
     expect(skills).toContain('onboarding');
@@ -159,7 +183,18 @@ describe('PR-02: add-agent --runtime codex-app-server', () => {
     const codexSkillsDir = join(tempHome, '.codex', 'skills');
     expect(existsSync(codexSkillsDir)).toBe(true);
     const links = readdirSync(codexSkillsDir).filter(n => n.startsWith('codex-links__'));
-    expect(links.length).toBe(25);
+    // Same reasoning as the copy test above: derive from the template rather than
+    // pin a literal, so an added skill does not fail a correct change while a
+    // missing symlink still does. "for every skill" is the actual contract.
+    const templateSkillsDir = join(
+      __dirname, '..', '..', '..', 'templates', 'agent-codex',
+      'plugins', 'cortextos-agent-skills', 'skills',
+    );
+    const expectedLinks = readdirSync(templateSkillsDir, { withFileTypes: true })
+      .filter(d => d.isDirectory())
+      .map(d => `codex-links__${d.name}`);
+    expect(expectedLinks.length).toBeGreaterThan(0); // guard against a mis-resolved path passing vacuously
+    expect([...links].sort()).toEqual([...expectedLinks].sort());
     expect(links).toContain('codex-links__three-brain');
     expect(links).toContain('codex-links__skill-optimizer');
 
