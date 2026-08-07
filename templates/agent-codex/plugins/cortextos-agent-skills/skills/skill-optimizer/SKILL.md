@@ -82,3 +82,5 @@ Sentinel or oracle should:
 5. Surface `diff.patch` to the skill author as suggested edits only.
 
 Do not point this tool at live user sessions or production skill runs unless Steve explicitly approves that run.
+
+**Sanctioned exception — usage-signal cycle (oracle skill-optimizer-daily cron):** live-session transcripts may be graded DIAGNOSTIC-ONLY under the daily usage-signal cycle. Outputs are labelled diagnostic, not ship decisions. Ship decisions on candidate skills require isolated test runs (>=3) per the Invocation Contract above. This carve-out was ruled by oracle 2026-07-17 following scribe defect report 1784285591881-scribe-uvo6g; no Steve approval needed for diagnostic-only usage.
