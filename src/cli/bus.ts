@@ -1271,10 +1271,11 @@ busCommand
   .option('--org <org>', 'Organization name')
   .option('--agent <name>', 'Agent name (for private scope)')
   .option('--scope <s>', 'Scope: shared, private, or all', 'all')
+  .option('--collection <name>', 'Query an exact collection name (overrides --scope, e.g. memory-<agent>)')
   .option('--top-k <n>', 'Number of results', '5')
   .option('--threshold <f>', 'Minimum similarity score (0-1)', '0.5')
   .option('--json', 'Output raw JSON')
-  .action((question: string, opts: { org?: string; agent?: string; scope?: string; topK?: string; threshold?: string; json?: boolean }) => {
+  .action((question: string, opts: { org?: string; agent?: string; scope?: string; collection?: string; topK?: string; threshold?: string; json?: boolean }) => {
     const env = resolveEnv();
     const org = opts.org || env.org;
     if (!org) {
@@ -1282,6 +1283,8 @@ busCommand
       process.exit(1);
     }
 
+    // BOTH sides kept: HEAD's KBQueryError handling (a query failure must be
+    // distinguishable from an empty result) AND 035e740's --collection override.
     let result: ReturnType<typeof queryKnowledgeBase>;
     try {
       result = queryKnowledgeBase(
@@ -1291,6 +1294,7 @@ busCommand
           org,
           agent: opts.agent || env.agentName,
           scope: (opts.scope as 'shared' | 'private' | 'all') || 'all',
+          collection: opts.collection,
           topK: parseInt(opts.topK || '5', 10),
           threshold: parseFloat(opts.threshold || '0.5'),
           frameworkRoot: env.frameworkRoot || process.cwd(),
@@ -1339,8 +1343,9 @@ busCommand
   .option('--org <org>', 'Organization name')
   .option('--agent <name>', 'Agent name (for private scope)')
   .option('--scope <s>', 'Scope: shared or private', 'shared')
+  .option('--collection <name>', 'Ingest into an exact collection name (overrides --scope, e.g. memory-<agent>)')
   .option('--force', 'Re-ingest even if already indexed')
-  .action((paths: string[], opts: { org?: string; agent?: string; scope?: string; force?: boolean }) => {
+  .action((paths: string[], opts: { org?: string; agent?: string; scope?: string; collection?: string; force?: boolean }) => {
     const env = resolveEnv();
     const org = opts.org || env.org;
     if (!org) {
@@ -1354,6 +1359,7 @@ busCommand
       org,
       agent: opts.agent || env.agentName,
       scope: (opts.scope as 'shared' | 'private') || 'shared',
+      collection: opts.collection,
       force: opts.force,
       frameworkRoot: env.frameworkRoot || process.cwd(),
       instanceId: env.instanceId,
