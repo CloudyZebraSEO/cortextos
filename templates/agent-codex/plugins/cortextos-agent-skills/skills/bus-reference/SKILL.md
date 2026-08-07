@@ -383,10 +383,13 @@ cortextos bus run-experiment <experiment_id> [changes_description]
 ### reject-experiment
 Terminally reject a proposed experiment using its immutable resolved rejection approval.
 The approval supplies operational binding and the rejection reason under the honest-fleet model; it is not cryptographic proof of who resolved it.
+The resolved rejection must include a nonempty resolution note or the command fails closed. The current approval schema stores that free-text note in `resolved_by` despite the identity-shaped field name; no current test can distinguish a note from a future identity value, so this mapping is an accepted latent hazard rather than an authorization control.
 
 ```bash
 cortextos bus reject-experiment <experiment_id> --approval-id <approval_id> [--agent <name>]
 ```
+
+`rejected_at` preserves the approval record's decision timestamp. `rejection_applied_at` is the local process-clock time on the machine that executed this command; it is not proof of who acted, when a human acted, non-repudiation, or clock correctness. The two clocks may be skewed, so ordering is not guaranteed. `rejection_applied_at` is permanently optional for legacy rejected rows, not pending backfill, and exact retries never populate or rewrite it. It is surfaced in JSON audit output; semantic aggregation and alerting are deferred.
 
 ### evaluate-experiment
 Evaluate a running experiment and decide keep/discard.

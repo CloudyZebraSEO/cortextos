@@ -29,6 +29,7 @@ export interface Experiment {
   changes_description: string | null;
   approval_id?: string;
   rejected_at?: string;
+  rejection_applied_at?: string;
   rejection_reason?: string;
 }
 
@@ -313,6 +314,11 @@ export function rejectExperiment(
     );
   }
 
+  // ACCEPTED LATENT HAZARD: approval.resolved_by is currently the free-text
+  // resolution NOTE despite its identity-shaped name, and rejection_reason
+  // depends on that contract. No validation or test here can distinguish a
+  // note from a future resolver-identity value; changing resolved_by semantics
+  // requires an explicit migration rather than silently reusing this mapping.
   const rejectionReason = approval.resolved_by?.trim();
   if (!rejectionReason) {
     throw new Error(`Approval ${approval.id} has no rejection reason`);
@@ -336,9 +342,14 @@ export function rejectExperiment(
     throw new Error(`Experiment ${experimentId} is '${experiment.status}', expected 'proposed'`);
   }
 
+  // Local process-clock evidence only. This can precede approval.resolved_at
+  // under cross-machine clock skew; never clamp or manufacture timestamp order.
+  // Exact retries return above and intentionally do not read the clock.
+  const rejectionAppliedAt = new Date().toISOString();
   experiment.status = 'rejected';
   experiment.approval_id = approval.id;
   experiment.rejected_at = approval.resolved_at;
+  experiment.rejection_applied_at = rejectionAppliedAt;
   experiment.rejection_reason = rejectionReason;
   saveExperiment(agentDir, experiment);
   return experiment;
