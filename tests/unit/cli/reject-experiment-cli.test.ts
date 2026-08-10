@@ -10,6 +10,9 @@ const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
 const entry = join(ROOT, 'src', 'cli', 'index.ts');
 const EXPERIMENT_ID = 'exp_1782561924_cli01';
 const APPROVAL_ID = 'approval_1782561924_cli01';
+// The child process has a 30s guard. Keep Vitest outside it, with 5s for
+// framework, IPC, and process-spawn overhead measured far below that margin.
+const CLI_TEST_TIMEOUT_MS = 35_000;
 
 let frameworkRoot: string;
 let instanceId: string;
@@ -121,7 +124,7 @@ describe('bus reject-experiment', () => {
     const persisted = JSON.parse(readFileSync(experimentFile, 'utf-8'));
     expect(persisted.status).toBe('rejected');
     expect(persisted.rejection_applied_at).toBe(output.rejection_applied_at);
-  });
+  }, CLI_TEST_TIMEOUT_MS);
 
   it('requires --approval-id before touching experiment state', () => {
     const before = readFileSync(experimentFile, 'utf-8');
@@ -129,7 +132,7 @@ describe('bus reject-experiment', () => {
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}\n${result.stderr}`).toMatch(/approval-id/i);
     expect(readFileSync(experimentFile, 'utf-8')).toBe(before);
-  });
+  }, CLI_TEST_TIMEOUT_MS);
 
   it('rejects a traversal target agent before touching experiment state', () => {
     writeApproval();
@@ -145,7 +148,7 @@ describe('bus reject-experiment', () => {
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}\n${result.stderr}`).toMatch(/Invalid agent name/i);
     expect(readFileSync(experimentFile, 'utf-8')).toBe(before);
-  });
+  }, CLI_TEST_TIMEOUT_MS);
 
   it('does not write when the resolved approval fails target binding', () => {
     writeApproval(resolvedApproval({ requesting_agent: 'atlas' }));
@@ -161,5 +164,5 @@ describe('bus reject-experiment', () => {
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}\n${result.stderr}`).toMatch(/requesting agent/i);
     expect(readFileSync(experimentFile, 'utf-8')).toBe(before);
-  });
+  }, CLI_TEST_TIMEOUT_MS);
 });
