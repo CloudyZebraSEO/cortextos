@@ -54,7 +54,169 @@ jobs:
         run: npm ci --prefix dashboard
 
       - name: Run unit tests
-        run: npm test
+        run: npm run test:capture -- --reporter=default
+
+      - name: Inspect reject-experiment CLI timing evidence
+        id: inspect-timings
+        continue-on-error: true
+        run: |
+          node <<'NODE'
+          const { randomUUID } = require('node:crypto');
+          const { appendFileSync, existsSync, readFileSync, statSync } = require('node:fs');
+          const { resolve } = require('node:path');
+
+          const reportPath = 'test-results/vitest-results.json';
+          const workspace = resolve(process.env.GITHUB_WORKSPACE || process.cwd());
+          const targetRelative = 'tests/unit/cli/reject-experiment-cli.test.ts';
+          // The production ubuntu runner stays case-sensitive. This fold only
+          // supports local Windows code paths and is dead in production CI.
+          const foldCase = process.platform === 'win32';
+          const candidateLimit = 20;
+          const normalizePath = (value) => {
+            const normalized = resolve(workspace, value).replace(/\\/g, '/');
+            return foldCase ? normalized.toLowerCase() : normalized;
+          };
+          const normalizeBasename = (value) => {
+            const basename = String(value).replace(/\\/g, '/').split('/').pop() ?? '';
+            return foldCase ? basename.toLowerCase() : basename;
+          };
+          const targetPath = normalizePath(targetRelative);
+          const targetBasename = normalizeBasename(targetRelative);
+          const requiredNames = [
+            'bus reject-experiment rejects the validated cross-agent experiment through the resolved approval',
+            'bus reject-experiment requires --approval-id before touching experiment state',
+            'bus reject-experiment rejects a traversal target agent before touching experiment state',
+            'bus reject-experiment does not write when the resolved approval fails target binding',
+          ];
+
+          function writeOutputs(values) {
+            const records = Object.entries(values).map(([key, value]) => {
+              if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key)) throw new Error(`invalid output key: ${key}`);
+              const text = String(value);
+              let delimiter;
+              do delimiter = `ghadelimiter_${randomUUID()}`;
+              while (text.includes(delimiter));
+              return `${key}<<${delimiter}\n${text}\n${delimiter}`;
+            });
+            appendFileSync(process.env.GITHUB_OUTPUT, `${records.join('\n')}\n`);
+          }
+
+          function classify(reason, details = {}) {
+            const valid = reason === 'valid';
+            writeOutputs({ valid, reason, ...details });
+            const message = `[timings] ${reason}: ${JSON.stringify(details)}`;
+            if (valid) console.log(message);
+            else console.warn(`::warning::${message}`);
+          }
+
+          if (!existsSync(reportPath) || statSync(reportPath).size === 0) {
+            classify('missing', { bytes: 0, required_cases: 0, duplicate_count: 0 });
+            process.exit(0);
+          }
+
+          const bytes = statSync(reportPath).size;
+          let report;
+          try {
+            report = JSON.parse(readFileSync(reportPath, 'utf8'));
+          } catch (error) {
+            classify('invalid_json', {
+              bytes,
+              required_cases: 0,
+              duplicate_count: 0,
+              detail: JSON.stringify(String(error?.message ?? error)),
+            });
+            process.exit(0);
+          }
+
+          const testResults = Array.isArray(report.testResults) ? report.testResults : [];
+          const observedFiles = testResults
+            .filter((file) => String(file?.name ?? '').length > 0);
+          const targetFiles = observedFiles
+            .filter((file) => normalizePath(String(file.name)) === targetPath);
+          const observedCandidates = observedFiles
+            .map((file) => String(file.name))
+            .filter((name) => normalizeBasename(name) === targetBasename);
+
+          if (targetFiles.length === 0 && observedCandidates.length > 0) {
+            const cappedCandidates = observedCandidates.slice(0, candidateLimit);
+            classify('target_unresolved', {
+              bytes,
+              required_cases: 0,
+              duplicate_count: 0,
+              test_results_total: testResults.length,
+              usable_name_count: observedFiles.length,
+              observed_candidates_total: observedCandidates.length,
+              observed_candidates_truncated: observedCandidates.length > candidateLimit,
+              expected_path_json: JSON.stringify(targetPath),
+              observed_candidates_json: JSON.stringify(cappedCandidates),
+            });
+            process.exit(0);
+          }
+
+          const targetAssertions = targetFiles
+            .flatMap((file) => Array.isArray(file.assertionResults) ? file.assertionResults : []);
+
+          const issues = [];
+          const maxDurations = {};
+          let duplicateCount = 0;
+
+          if (report.success !== true) issues.push('report.success is not true');
+          if (targetAssertions.length === 0) issues.push(`target file not found: ${targetRelative}`);
+
+          for (const fullName of requiredNames) {
+            const matches = targetAssertions.filter((assertion) => assertion?.fullName === fullName);
+            if (matches.length === 0) {
+              issues.push(`missing required identity: ${fullName}`);
+              continue;
+            }
+
+            duplicateCount += Math.max(0, matches.length - 1);
+            const validMatches = matches.filter((assertion) =>
+              assertion?.status === 'passed'
+              && Number.isFinite(assertion?.duration)
+              && assertion.duration >= 0,
+            );
+
+            // A passing duplicate must never conceal a bad observation. Mixed
+            // pass/non-pass or invalid-duration sets deliberately invalidate capture.
+            if (validMatches.length !== matches.length) {
+              issues.push(`non-passing or invalid-duration observation: ${fullName}`);
+              continue;
+            }
+
+            maxDurations[fullName] = Math.max(...validMatches.map((assertion) => assertion.duration));
+          }
+
+          if (issues.length > 0) {
+            classify('target_invalid', {
+              bytes,
+              required_cases: requiredNames.length,
+              duplicate_count: duplicateCount,
+              test_results_total: testResults.length,
+              usable_name_count: observedFiles.length,
+              detail: JSON.stringify(issues),
+            });
+            process.exit(0);
+          }
+
+          classify('valid', {
+            bytes,
+            required_cases: requiredNames.length,
+            duplicate_count: duplicateCount,
+            test_results_total: testResults.length,
+            usable_name_count: observedFiles.length,
+            max_durations_json: JSON.stringify(maxDurations),
+          });
+          NODE
+
+      - name: Upload green CLI timing evidence
+        if: ${{ success() && steps.inspect-timings.outcome == 'success' && steps.inspect-timings.outputs.valid == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vitest-green-cli-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/vitest-results.json
+          if-no-files-found: warn
 
       - name: Run codex parity tests
         run: npm run test:codex
