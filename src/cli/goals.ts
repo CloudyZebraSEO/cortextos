@@ -2,11 +2,16 @@ import { Command } from 'commander';
 import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { logEvent } from '../bus/event.js';
-import type { AgentConfig, BusPaths } from '../types/index.js';
+import { listTasks } from '../bus/task.js';
+import type { AgentConfig, BusPaths, Task } from '../types/index.js';
 import { atomicWriteSync } from '../utils/atomic.js';
 import { resolvePaths } from '../utils/paths.js';
 
 const NAME_RE = /^[A-Za-z0-9_-]+$/;
+const TASK_ID_RE = /^task_[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const DEFAULT_STANDING_STALE_DAYS = 14;
+const DEFAULT_STANDING_RENEWAL_LIMIT = 3;
 
 export const goalsCommand = new Command('goals')
   .description('Manage goals.json and auto-generate GOALS.md for agents');
@@ -15,9 +20,19 @@ export const goalsCommand = new Command('goals')
 // Shared helpers (reused by generate-md + cascade)
 // ---------------------------------------------------------------------------
 
+export interface StandingTaskEntry {
+  task_id: string;
+  added_on: string;
+  last_reaffirmed: string;
+  renewal_count: number;
+  keep_reason?: string;
+  keep_reason_at?: string;
+}
+
 export interface GoalsData {
   focus?: string;
   goals?: Array<string | { title: string }>;
+  standing?: StandingTaskEntry[];
   bottleneck?: string;
   updated_at?: string;
   updated_by?: string;
@@ -26,6 +41,7 @@ export interface GoalsData {
 /** Render GOALS.md text from a parsed goals.json object. */
 export function renderGoalsMd(agent: string, org: string, data: GoalsData): string {
   const goals = Array.isArray(data.goals) ? data.goals : [];
+  const standing = Array.isArray(data.standing) ? data.standing : [];
   const focus = typeof data.focus === 'string' ? data.focus : '';
   const bottleneck = typeof data.bottleneck === 'string' ? data.bottleneck : '';
   const updatedAt = typeof data.updated_at === 'string' ? data.updated_at : new Date().toISOString();
@@ -49,6 +65,16 @@ export function renderGoalsMd(agent: string, org: string, data: GoalsData): stri
     goals.forEach((g, i) => {
       const title = typeof g === 'string' ? g : (g as { title: string }).title;
       lines.push(`${i + 1}. ${title}`);
+    });
+  }
+
+  lines.push('', '## Standing / No Action');
+  if (standing.length === 0) {
+    lines.push('(none)');
+  } else {
+    standing.forEach((entry) => {
+      const keep = entry.keep_reason ? `; keep: ${entry.keep_reason}` : '';
+      lines.push(`- ${entry.task_id} (added ${entry.added_on}; reaffirmed ${entry.last_reaffirmed}; renewals ${entry.renewal_count}${keep})`);
     });
   }
 
@@ -133,8 +159,49 @@ goalsCommand
 // This makes "all-N-fresh" an enforced invariant: omit an agent → verify fails.
 // ---------------------------------------------------------------------------
 
-interface StagingAgent { focus?: string; goals?: string[]; bottleneck?: string; }
+interface StagingAgent { focus?: string; goals?: string[]; standing?: StandingTaskEntry[]; bottleneck?: string; }
 interface Staging { daily_focus?: string; agents?: Record<string, StagingAgent>; }
+
+function isIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function validateStandingEntry(value: unknown): value is StandingTaskEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Partial<StandingTaskEntry>;
+  if (typeof entry.task_id !== 'string' || !TASK_ID_RE.test(entry.task_id)) return false;
+  if (!isIsoTimestamp(entry.added_on) || !isIsoTimestamp(entry.last_reaffirmed)) return false;
+  if (Date.parse(entry.last_reaffirmed) < Date.parse(entry.added_on)) return false;
+  if (!Number.isInteger(entry.renewal_count) || (entry.renewal_count as number) < 0) return false;
+  if (entry.keep_reason !== undefined && (typeof entry.keep_reason !== 'string' || !entry.keep_reason.trim())) return false;
+  if (entry.keep_reason_at !== undefined && !isIsoTimestamp(entry.keep_reason_at)) return false;
+  return (entry.keep_reason === undefined) === (entry.keep_reason_at === undefined);
+}
+
+function standingTransitionError(current: StandingTaskEntry, previous: StandingTaskEntry | undefined): string | null {
+  if (!previous) return current.renewal_count === 0 ? null : 'new standing entries must start with renewal_count 0';
+  if (Date.parse(current.added_on) !== Date.parse(previous.added_on)) return 'added_on is immutable';
+
+  const currentReaffirmed = Date.parse(current.last_reaffirmed);
+  const previousReaffirmed = Date.parse(previous.last_reaffirmed);
+  if (currentReaffirmed < previousReaffirmed) return 'last_reaffirmed cannot move backwards';
+  if (currentReaffirmed === previousReaffirmed && current.renewal_count !== previous.renewal_count) {
+    return 'unchanged last_reaffirmed requires unchanged renewal_count';
+  }
+  if (currentReaffirmed > previousReaffirmed && current.renewal_count !== previous.renewal_count + 1) {
+    return 'a reaffirmation must increment renewal_count exactly once';
+  }
+  return null;
+}
+
+/** A tracked task is carried only by a literal ID in active goals or standing. */
+export function taskHasGoalCorrespondence(
+  task: Pick<Task, 'id'>,
+  goals: string[],
+  standing: StandingTaskEntry[],
+): boolean {
+  return goals.some((goal) => goal.includes(task.id)) || standing.some((entry) => entry.task_id === task.id);
+}
 
 export interface CascadeResult { exitCode: number; out: string[]; err: string[]; }
 export interface CascadeReceiptOptions {
@@ -268,7 +335,18 @@ export function checkCascadeReceipt(
  */
 export function runCascade(
   frameworkRoot: string,
-  options: { input: string; org: string; dryRun?: boolean; cascadeReceipt?: CascadeReceiptOptions },
+  options: {
+    input: string;
+    org: string;
+    dryRun?: boolean;
+    cascadeReceipt?: CascadeReceiptOptions;
+    /** Canonical task snapshot for carry-forward coverage. null = store unavailable. */
+    trackedTasks?: Task[] | null;
+    /** Reaffirmation age that makes a standing entry warn during dry-run. */
+    standingStaleDays?: number;
+    /** Renewal count at which an explicit keep-or-kill decision becomes mandatory. */
+    standingRenewalLimit?: number;
+  },
 ): CascadeResult {
   const out: string[] = [];
   const err: string[] = [];
@@ -276,8 +354,16 @@ export function runCascade(
   const nowIso = new Date(runStartMs).toISOString();
   const todayUtc = nowIso.slice(0, 10);
   const fail = (msg: string): CascadeResult => { err.push(`Error: ${msg}`); return { exitCode: 1, out, err }; };
+  const standingStaleDays = options.standingStaleDays ?? DEFAULT_STANDING_STALE_DAYS;
+  const standingRenewalLimit = options.standingRenewalLimit ?? DEFAULT_STANDING_RENEWAL_LIMIT;
 
   if (!NAME_RE.test(options.org)) return fail('org must be alphanumeric/dash/underscore only');
+  if (!Number.isFinite(standingStaleDays) || standingStaleDays <= 0) {
+    return fail('standingStaleDays must be a positive number');
+  }
+  if (!Number.isInteger(standingRenewalLimit) || standingRenewalLimit <= 0) {
+    return fail('standingRenewalLimit must be a positive integer');
+  }
   const orgDir = join(frameworkRoot, 'orgs', options.org);
   if (!existsSync(orgDir)) return fail(`org not found: ${orgDir}`);
 
@@ -307,17 +393,109 @@ export function runCascade(
     const goals = a.goals;
     if (!Array.isArray(goals) || goals.length === 0) return fail(`agent '${name}': non-empty 'goals' array required`);
     if ((goals as unknown[]).some((g) => typeof g !== 'string' || !(g as string).trim())) return fail(`agent '${name}': all goals must be non-empty strings`);
+    if (a.standing !== undefined) {
+      if (!Array.isArray(a.standing)) return fail(`agent '${name}': 'standing' must be an array when provided`);
+      if (a.standing.some((entry) => !validateStandingEntry(entry))) {
+        return fail(`agent '${name}': standing entries require task_id, valid added_on/last_reaffirmed ISO timestamps, and renewal_count`);
+      }
+      if (new Set(a.standing.map((entry) => entry.task_id)).size !== a.standing.length) {
+        return fail(`agent '${name}': standing task IDs must be unique`);
+      }
+
+      const priorGoalsPath = join(orgDir, 'agents', name, 'goals.json');
+      let priorStanding: StandingTaskEntry[] = [];
+      if (existsSync(priorGoalsPath)) {
+        let priorGoals: GoalsData;
+        try {
+          priorGoals = JSON.parse(readFileSync(priorGoalsPath, 'utf-8')) as GoalsData;
+        } catch {
+          return fail(`agent '${name}': prior goals.json unavailable; standing renewal transition is UNKNOWN`);
+        }
+        if (priorGoals.standing !== undefined) {
+          if (!Array.isArray(priorGoals.standing) || priorGoals.standing.some((entry) => !validateStandingEntry(entry))) {
+            return fail(`agent '${name}': prior standing state is invalid; renewal transition is UNKNOWN`);
+          }
+          priorStanding = priorGoals.standing;
+        }
+      }
+
+      for (const entry of a.standing) {
+        const previous = priorStanding.find((candidate) => candidate.task_id === entry.task_id);
+        const transitionError = standingTransitionError(entry, previous);
+        if (transitionError) return fail(`agent '${name}' standing '${entry.task_id}': ${transitionError}`);
+        if (entry.renewal_count >= standingRenewalLimit) {
+          if (!entry.keep_reason || !entry.keep_reason_at
+            || Date.parse(entry.keep_reason_at) !== Date.parse(entry.last_reaffirmed)) {
+            return fail(
+              `agent '${name}' standing '${entry.task_id}': renewal_count ${entry.renewal_count} requires an explicit keep_reason at the current last_reaffirmed, or remove/close the task`,
+            );
+          }
+        }
+      }
+    }
   }
+
+  // Coverage is a write precondition, not only a dry-run diagnostic. The CLI
+  // always supplies a snapshot (or null when the store is unavailable).
+  const missingTrackedTasks = options.trackedTasks?.filter(
+    (task) => (task.status === 'in_progress' || task.status === 'blocked') && roster.includes(task.assigned_to),
+  ).filter((task) => {
+    const stagedAgent = staging.agents?.[task.assigned_to];
+    return !taskHasGoalCorrespondence(task, stagedAgent?.goals ?? [], stagedAgent?.standing ?? []);
+  }).sort((a, b) => a.assigned_to.localeCompare(b.assigned_to) || a.id.localeCompare(b.id));
 
   // --- Dry run: print the plan, make NO writes ---
   if (options.dryRun) {
     out.push(`[dry-run] org ${options.org} — daily_focus: "${staging.daily_focus}"`);
     out.push(`[dry-run] would write ${staged.length} agent goals.json + regen GOALS.md:`);
-    for (const [name, a] of staged) out.push(`  - ${name}: ${(a.goals as string[]).length} goals, focus="${a.focus}"`);
+    for (const [name, a] of staged) {
+      out.push(`  - ${name}: ${(a.goals as string[]).length} goals, ${(a.standing ?? []).length} standing, focus="${a.focus}"`);
+    }
     const omitted = roster.filter((r) => !staging.agents![r]);
     if (omitted.length) out.push(`[dry-run] WARNING: roster agents NOT in staging (would FAIL verify): ${omitted.join(', ')}`);
+    const staleThresholdMs = standingStaleDays * 24 * 60 * 60 * 1000;
+    const staleStanding = staged
+      .flatMap(([name, agent]) => (agent.standing ?? []).map((entry) => ({ name, entry })))
+      .filter(({ entry }) => runStartMs - Date.parse(entry.last_reaffirmed) >= staleThresholdMs)
+      .sort((a, b) => a.name.localeCompare(b.name) || a.entry.task_id.localeCompare(b.entry.task_id));
+    if (staleStanding.length > 0) {
+      out.push(`[dry-run] WARNING: standing tasks not reaffirmed within ${standingStaleDays} days:`);
+      for (const { name, entry } of staleStanding) {
+        out.push(`  - ${name}: ${entry.task_id} - last reaffirmed ${entry.last_reaffirmed}`);
+      }
+    }
+    const standingKeepDecisions = staged
+      .flatMap(([name, agent]) => (agent.standing ?? []).map((entry) => ({ name, entry })))
+      .filter(({ entry }) => entry.renewal_count >= standingRenewalLimit)
+      .sort((a, b) => a.name.localeCompare(b.name) || a.entry.task_id.localeCompare(b.entry.task_id));
+    for (const { name, entry } of standingKeepDecisions) {
+      out.push(`[dry-run] KEEP DECISION: ${name}: ${entry.task_id} at renewal ${entry.renewal_count} - ${entry.keep_reason}`);
+    }
+    if (options.trackedTasks === null) {
+      out.push('[dry-run] WARNING: tracked-task check unavailable; carried-forward goal coverage is UNKNOWN.');
+    } else if (missingTrackedTasks) {
+      if (missingTrackedTasks.length > 0) {
+        out.push('[dry-run] WARNING: tracked tasks missing from staged goals and standing list:');
+        for (const task of missingTrackedTasks) {
+          out.push(`  - ${task.assigned_to}: ${task.id} - ${task.title} (${task.status})`);
+        }
+      }
+    }
     out.push('[dry-run] no files written.');
     return { exitCode: 0, out, err };
+  }
+
+  // Live cascades fail closed before the first write. A successful dry-run is
+  // useful operator feedback, but is not durable authority for a later live
+  // invocation and therefore cannot substitute for this check.
+  if (options.trackedTasks == null) {
+    return fail('tracked-task check unavailable; carried-forward goal coverage is UNKNOWN; no files written');
+  }
+  if (missingTrackedTasks && missingTrackedTasks.length > 0) {
+    const missing = missingTrackedTasks
+      .map((task) => `${task.assigned_to}:${task.id} (${task.status})`)
+      .join(', ');
+    return fail(`tracked tasks missing from staged goals and standing list: ${missing}; no files written`);
   }
 
   // --- Apply (atomic) ---
@@ -336,6 +514,7 @@ export function runCascade(
     const goalsJson = {
       focus: a.focus,
       goals: a.goals,
+      standing: a.standing ?? [],
       bottleneck: typeof a.bottleneck === 'string' ? a.bottleneck : '',
       updated_at: nowIso,
       updated_by: 'cascade',
@@ -401,16 +580,26 @@ goalsCommand
   .requiredOption('--input <file>', 'Path to staging.json')
   .requiredOption('--org <org>', 'Org name')
   .option('--dry-run', 'Validate and print the plan; make no writes')
-  .action((options: { input: string; org: string; dryRun?: boolean }) => {
+  .option('--standing-stale-days <days>', 'Warn when standing tasks have not been reaffirmed within this many days', String(DEFAULT_STANDING_STALE_DAYS))
+  .option('--standing-renewal-limit <count>', 'Require an explicit keep-or-kill decision at this renewal count', String(DEFAULT_STANDING_RENEWAL_LIMIT))
+  .action((options: { input: string; org: string; dryRun?: boolean; standingStaleDays: string; standingRenewalLimit: string }) => {
     const frameworkRoot = process.env.CTX_FRAMEWORK_ROOT || process.cwd();
     const agentName = process.env.CTX_AGENT_NAME || 'goals-cascade';
     const instanceId = process.env.CTX_INSTANCE_ID || 'default';
+    const paths = resolvePaths(agentName, instanceId, options.org);
     const enabled = isCascadeReceiptEnabled(frameworkRoot, options.org, agentName);
     const r = runCascade(frameworkRoot, {
-      ...options,
+      input: options.input,
+      org: options.org,
+      dryRun: options.dryRun,
+      standingStaleDays: Number(options.standingStaleDays),
+      standingRenewalLimit: Number(options.standingRenewalLimit),
+      trackedTasks: existsSync(paths.taskDir)
+        ? [...listTasks(paths, { status: 'in_progress' }), ...listTasks(paths, { status: 'blocked' })]
+        : null,
       cascadeReceipt: {
         enabled,
-        paths: resolvePaths(agentName, instanceId, options.org),
+        paths,
         agentName,
       },
     });

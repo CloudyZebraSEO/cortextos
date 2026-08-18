@@ -14,7 +14,8 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { checkCascadeReceipt, runCascade } from '../../../src/cli/goals';
-import type { BusPaths } from '../../../src/types';
+import type { StandingTaskEntry } from '../../../src/cli/goals';
+import type { BusPaths, Task } from '../../../src/types';
 
 const ORG = 'testorg';
 let root: string;
@@ -62,6 +63,44 @@ function makePaths(agent = 'oracle'): BusPaths {
   };
 }
 
+function makeTask(id: string, title: string, assignedTo: string, status: Task['status'] = 'in_progress'): Task {
+  return {
+    id,
+    title,
+    description: '',
+    type: 'agent',
+    needs_approval: false,
+    status,
+    assigned_to: assignedTo,
+    created_by: 'aurex',
+    org: ORG,
+    priority: 'normal',
+    project: '',
+    kpi_key: null,
+    created_at: '2026-08-18T12:00:00Z',
+    updated_at: '2026-08-18T12:00:00Z',
+    completed_at: null,
+    due_date: null,
+    archived: false,
+  };
+}
+
+function makeStanding(
+  taskId: string,
+  lastReaffirmed = new Date().toISOString(),
+  addedOn = lastReaffirmed,
+  renewalCount = 0,
+  keepReason?: string,
+): StandingTaskEntry {
+  return {
+    task_id: taskId,
+    added_on: addedOn,
+    last_reaffirmed: lastReaffirmed,
+    renewal_count: renewalCount,
+    ...(keepReason ? { keep_reason: keepReason, keep_reason_at: lastReaffirmed } : {}),
+  };
+}
+
 function readEvents(paths: BusPaths, agent: string): Array<Record<string, any>> {
   const dir = join(paths.analyticsDir, 'events', agent);
   if (!existsSync(dir)) return [];
@@ -82,7 +121,7 @@ describe('goals cascade — runCascade', () => {
     roster.forEach((n) => addAgent(n));
     const input = writeStaging(happyStaging(roster));
 
-    const r = runCascade(root, { input, org: ORG });
+    const r = runCascade(root, { input, org: ORG, trackedTasks: [] });
     expect(r.exitCode).toBe(0);
     expect(r.out.join('\n')).toMatch(/verified all fresh/);
     // every agent's goals.json written with updated_by cascade + GOALS.md regen
@@ -102,7 +141,7 @@ describe('goals cascade — runCascade', () => {
     addAgent('aurex'); addAgent('oracle'); addAgent('codex', /* stale */ true);
     const input = writeStaging(happyStaging(['aurex', 'oracle'])); // omits codex
 
-    const r = runCascade(root, { input, org: ORG });
+    const r = runCascade(root, { input, org: ORG, trackedTasks: [] });
     expect(r.exitCode).toBe(1);
     expect(r.err.join('\n')).toMatch(/FAILED — stale:/);
     expect(r.err.join('\n')).toContain('codex');
@@ -154,8 +193,8 @@ describe('goals cascade — runCascade', () => {
     roster.forEach((n) => addAgent(n));
     const input = writeStaging(happyStaging(roster));
 
-    expect(runCascade(root, { input, org: ORG }).exitCode).toBe(0);
-    const r2 = runCascade(root, { input, org: ORG });
+    expect(runCascade(root, { input, org: ORG, trackedTasks: [] }).exitCode).toBe(0);
+    const r2 = runCascade(root, { input, org: ORG, trackedTasks: [] });
     expect(r2.exitCode).toBe(0);
     expect(r2.out.join('\n')).toMatch(/verified all fresh/);
   });
@@ -185,6 +224,7 @@ describe('goals cascade — runCascade', () => {
     const r = runCascade(root, {
       input,
       org: ORG,
+      trackedTasks: [],
       cascadeReceipt: { enabled: true, paths, agentName: 'oracle' },
     });
 
@@ -215,6 +255,305 @@ describe('goals cascade — runCascade', () => {
 
     expect(r.exitCode).toBe(0);
     expect(readEvents(paths, 'oracle')).toEqual([]);
+  });
+
+  it('9a. dry-run warns on in_progress and blocked tasks omitted from goals and standing without writing', () => {
+    const roster = ['atlas', 'scribe'];
+    roster.forEach((n) => addAgent(n, true));
+    const input = writeStaging(happyStaging(roster));
+    const before = roster.map((n) => readFileSync(join(agentDir(n), 'goals.json'), 'utf-8'));
+    const trackedTasks = [
+      makeTask('task_1', 'Port turn lifecycle records onto the Claude PTY path', 'atlas'),
+      makeTask('task_2', 'Join on fire identity, not arrival order', 'scribe', 'blocked'),
+      makeTask('task_3', 'Completed task must not warn', 'scribe', 'completed'),
+      makeTask('task_4', 'Pending task must not warn', 'scribe', 'pending'),
+    ];
+
+    const r = runCascade(root, { input, org: ORG, dryRun: true, trackedTasks });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.out).toContain('[dry-run] WARNING: tracked tasks missing from staged goals and standing list:');
+    expect(r.out.join('\n')).toContain('atlas: task_1 - Port turn lifecycle records onto the Claude PTY path (in_progress)');
+    expect(r.out.join('\n')).toContain('scribe: task_2 - Join on fire identity, not arrival order (blocked)');
+    expect(r.out.join('\n')).not.toContain('task_3');
+    expect(r.out.join('\n')).not.toContain('task_4');
+    expect(r.out.at(-1)).toBe('[dry-run] no files written.');
+    roster.forEach((n, i) => {
+      expect(readFileSync(join(agentDir(n), 'goals.json'), 'utf-8')).toBe(before[i]);
+    });
+  });
+
+  it('9b. dry-run accepts a literal task ID in goals or the exact ID in standing', () => {
+    const roster = ['atlas', 'scribe'];
+    roster.forEach((n) => addAgent(n, true));
+    const atlasTask = makeTask(
+      'task_1786107597454_04571702',
+      '[INSTRUMENTATION] Port turn-lifecycle records from codex-app-server-pty onto the Claude PTY path',
+      'atlas',
+    );
+    const scribeTask = makeTask(
+      'task_1786968150487_25256601',
+      'GOAL: Join on FIRE IDENTITY, not arrival order, when attributing cron executions',
+      'scribe',
+    );
+    const input = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        atlas: { focus: 'atlas', goals: [`Continue instrumentation (${atlasTask.id})`] },
+        scribe: { focus: 'scribe', goals: ['Maintain standing delivery discipline'], standing: [makeStanding(scribeTask.id)] },
+      },
+    });
+
+    const r = runCascade(root, { input, org: ORG, dryRun: true, trackedTasks: [atlasTask, scribeTask] });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.out.join('\n')).not.toContain('tracked tasks missing from staged goals and standing list');
+  });
+
+  it('9c. generic category text does not clear a tracked task without its literal ID', () => {
+    addAgent('atlas', true);
+    const task = makeTask(
+      'task_1786107597454_04571702',
+      '[INSTRUMENTATION] Port turn-lifecycle records onto the Claude PTY path',
+      'atlas',
+    );
+    const input = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        atlas: {
+          focus: 'atlas',
+          goals: [`Available for planning/review work as dispatched (${task.id.slice(0, -1)})`],
+        },
+      },
+    });
+
+    const r = runCascade(root, { input, org: ORG, dryRun: true, trackedTasks: [task] });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.out.join('\n')).toContain(`atlas: ${task.id}`);
+  });
+
+  it('9d. standing requires unique task IDs and valid ordered ISO timestamps before any write', () => {
+    addAgent('scribe', true);
+    const before = readFileSync(join(agentDir('scribe'), 'goals.json'), 'utf-8');
+    const nonArray = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: { scribe: { focus: 'scribe', goals: ['g'], standing: 'task_1786968150487_25256601' } },
+    });
+    const nonArrayResult = runCascade(root, { input: nonArray, org: ORG });
+    expect(nonArrayResult.exitCode).toBe(1);
+    expect(nonArrayResult.err.join('\n')).toContain("agent 'scribe': 'standing' must be an array when provided");
+    expect(readFileSync(join(agentDir('scribe'), 'goals.json'), 'utf-8')).toBe(before);
+
+    const malformed = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: { scribe: { focus: 'scribe', goals: ['g'], standing: [{ task_id: 'not-a-task-id', added_on: 'today', last_reaffirmed: 'today' }] } },
+    });
+
+    const r = runCascade(root, { input: malformed, org: ORG });
+
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain("agent 'scribe': standing entries require task_id, valid added_on/last_reaffirmed ISO timestamps, and renewal_count");
+    expect(readFileSync(join(agentDir('scribe'), 'goals.json'), 'utf-8')).toBe(before);
+
+    const duplicateId = 'task_1786968150487_25256601';
+    const duplicateEntry = makeStanding(duplicateId);
+    const duplicate = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: { scribe: { focus: 'scribe', goals: ['g'], standing: [duplicateEntry, duplicateEntry] } },
+    });
+    const duplicateResult = runCascade(root, { input: duplicate, org: ORG });
+    expect(duplicateResult.exitCode).toBe(1);
+    expect(duplicateResult.err.join('\n')).toContain("agent 'scribe': standing task IDs must be unique");
+    expect(readFileSync(join(agentDir('scribe'), 'goals.json'), 'utf-8')).toBe(before);
+
+    const reversed = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        scribe: {
+          focus: 'scribe',
+          goals: ['g'],
+          standing: [makeStanding(duplicateId, '2026-08-17T00:00:00.000Z', '2026-08-18T00:00:00.000Z')],
+        },
+      },
+    });
+    const reversedResult = runCascade(root, { input: reversed, org: ORG });
+    expect(reversedResult.exitCode).toBe(1);
+    expect(reversedResult.err.join('\n')).toContain('valid added_on/last_reaffirmed ISO timestamps');
+    expect(readFileSync(join(agentDir('scribe'), 'goals.json'), 'utf-8')).toBe(before);
+  });
+
+  it('9e. apply persists standing separately and renders it in GOALS.md', () => {
+    addAgent('scribe');
+    const standingId = 'task_1786968150487_25256601';
+    const standingEntry = makeStanding(standingId, '2026-08-18T12:00:00.000Z', '2026-08-18T11:00:00.000Z');
+    const input = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: { scribe: { focus: 'scribe', goals: ['Active delivery task'], standing: [standingEntry] } },
+    });
+
+    const r = runCascade(root, {
+      input,
+      org: ORG,
+      trackedTasks: [makeTask(standingId, 'Standing delivery task', 'scribe')],
+    });
+
+    expect(r.exitCode).toBe(0);
+    const goalsJson = JSON.parse(readFileSync(join(agentDir('scribe'), 'goals.json'), 'utf-8'));
+    expect(goalsJson.standing).toEqual([standingEntry]);
+    const goalsMd = readFileSync(join(agentDir('scribe'), 'GOALS.md'), 'utf-8');
+    expect(goalsMd).toContain('## Standing / No Action');
+    expect(goalsMd).toContain(`- ${standingId} (added ${standingEntry.added_on}; reaffirmed ${standingEntry.last_reaffirmed}; renewals 0)`);
+  });
+
+  it('9f. dry-run warns on stale standing entries using the configurable 14-day default', () => {
+    addAgent('aurex', true);
+    const task = makeTask('task_1783606770013_10596021', 'Quota detector', 'aurex', 'blocked');
+    const lastReaffirmed = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    const addedOn = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000).toISOString();
+    const input = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: { aurex: { focus: 'aurex', goals: ['Coordinate approvals'], standing: [makeStanding(task.id, lastReaffirmed, addedOn)] } },
+    });
+
+    const defaultResult = runCascade(root, { input, org: ORG, dryRun: true, trackedTasks: [task] });
+    expect(defaultResult.exitCode).toBe(0);
+    expect(defaultResult.out).toContain('[dry-run] WARNING: standing tasks not reaffirmed within 14 days:');
+    expect(defaultResult.out.join('\n')).toContain(`aurex: ${task.id} - last reaffirmed ${lastReaffirmed}`);
+    expect(defaultResult.out.join('\n')).not.toContain('tracked tasks missing from staged goals and standing list');
+
+    const configuredResult = runCascade(root, {
+      input,
+      org: ORG,
+      dryRun: true,
+      trackedTasks: [task],
+      standingStaleDays: 30,
+    });
+    expect(configuredResult.exitCode).toBe(0);
+    expect(configuredResult.out.join('\n')).not.toContain('standing tasks not reaffirmed within');
+  });
+
+  it('9g. dry-run reports UNKNOWN coverage when the canonical task store is unavailable', () => {
+    addAgent('aurex', true);
+    const input = writeStaging(happyStaging(['aurex']));
+
+    const r = runCascade(root, { input, org: ORG, dryRun: true, trackedTasks: null });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.out).toContain('[dry-run] WARNING: tracked-task check unavailable; carried-forward goal coverage is UNKNOWN.');
+    expect(r.out.at(-1)).toBe('[dry-run] no files written.');
+  });
+
+  it('9h. standing reaffirmation increments exactly once and renewal 3 requires a recorded keep decision', () => {
+    addAgent('aurex');
+    const taskId = 'task_1783606770013_10596021';
+    const addedOn = '2026-08-01T00:00:00.000Z';
+    const previous = makeStanding(taskId, '2026-08-17T00:00:00.000Z', addedOn, 2);
+    const goalsPath = join(agentDir('aurex'), 'goals.json');
+    writeFileSync(goalsPath, JSON.stringify({ focus: 'old', goals: ['old'], standing: [previous] }));
+    const before = readFileSync(goalsPath, 'utf-8');
+
+    const skippedCount = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        aurex: {
+          focus: 'aurex',
+          goals: ['Coordinate approvals'],
+          standing: [makeStanding(taskId, '2026-08-18T00:00:00.000Z', addedOn, 2)],
+        },
+      },
+    });
+    const skippedResult = runCascade(root, { input: skippedCount, org: ORG, dryRun: true });
+    expect(skippedResult.exitCode).toBe(1);
+    expect(skippedResult.err.join('\n')).toContain('a reaffirmation must increment renewal_count exactly once');
+    expect(readFileSync(goalsPath, 'utf-8')).toBe(before);
+
+    const silentThirdRenewal = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        aurex: {
+          focus: 'aurex',
+          goals: ['Coordinate approvals'],
+          standing: [makeStanding(taskId, '2026-08-18T00:00:00.000Z', addedOn, 3)],
+        },
+      },
+    });
+    const blockedResult = runCascade(root, { input: silentThirdRenewal, org: ORG, dryRun: true });
+    expect(blockedResult.exitCode).toBe(1);
+    expect(blockedResult.err.join('\n')).toContain('renewal_count 3 requires an explicit keep_reason');
+    expect(readFileSync(goalsPath, 'utf-8')).toBe(before);
+
+    const raisedLimitResult = runCascade(root, {
+      input: silentThirdRenewal,
+      org: ORG,
+      dryRun: true,
+      standingRenewalLimit: 4,
+    });
+    expect(raisedLimitResult.exitCode).toBe(0);
+    expect(raisedLimitResult.out.join('\n')).not.toContain('KEEP DECISION');
+
+    const explicitKeep = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        aurex: {
+          focus: 'aurex',
+          goals: ['Coordinate approvals'],
+          standing: [makeStanding(taskId, '2026-08-18T00:00:00.000Z', addedOn, 3, 'Still blocked on external approval')],
+        },
+      },
+    });
+    const keepResult = runCascade(root, { input: explicitKeep, org: ORG, dryRun: true });
+    expect(keepResult.exitCode).toBe(0);
+    expect(keepResult.out).toContain(`[dry-run] KEEP DECISION: aurex: ${taskId} at renewal 3 - Still blocked on external approval`);
+    expect(readFileSync(goalsPath, 'utf-8')).toBe(before);
+
+    const appliedKeep = runCascade(root, {
+      input: explicitKeep,
+      org: ORG,
+      trackedTasks: [makeTask(taskId, 'Quota detector', 'aurex', 'blocked')],
+    });
+    expect(appliedKeep.exitCode).toBe(0);
+    const persisted = JSON.parse(readFileSync(goalsPath, 'utf-8'));
+    expect(persisted.standing[0]).toMatchObject({
+      task_id: taskId,
+      renewal_count: 3,
+      keep_reason: 'Still blocked on external approval',
+      keep_reason_at: '2026-08-18T00:00:00.000Z',
+    });
+    expect(readFileSync(join(agentDir('aurex'), 'GOALS.md'), 'utf-8')).toContain('keep: Still blocked on external approval');
+  });
+
+  it('9i. live apply fails before writes when a tracked task is missing from goals and standing', () => {
+    addAgent('aurex', true);
+    const input = writeStaging(happyStaging(['aurex']));
+    const trackedTasks = [makeTask('task_1', 'Not present in staged goals', 'aurex')];
+    const before = readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8');
+
+    const r = runCascade(root, { input, org: ORG, trackedTasks });
+
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('tracked tasks missing from staged goals and standing list: aurex:task_1 (in_progress)');
+    expect(readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8')).toBe(before);
+    expect(existsSync(join(root, 'orgs', ORG, 'goals.json'))).toBe(false);
+  });
+
+  it('9j. live apply fails before writes when the tracked-task snapshot is unavailable or omitted', () => {
+    addAgent('aurex', true);
+    const input = writeStaging(happyStaging(['aurex']));
+    const before = readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8');
+
+    const r = runCascade(root, { input, org: ORG, trackedTasks: null });
+
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('tracked-task check unavailable; carried-forward goal coverage is UNKNOWN');
+    expect(readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8')).toBe(before);
+    expect(existsSync(join(root, 'orgs', ORG, 'goals.json'))).toBe(false);
+
+    const omitted = runCascade(root, { input, org: ORG });
+    expect(omitted.exitCode).toBe(1);
+    expect(omitted.err.join('\n')).toContain('tracked-task check unavailable; carried-forward goal coverage is UNKNOWN');
+    expect(readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8')).toBe(before);
+    expect(existsSync(join(root, 'orgs', ORG, 'goals.json'))).toBe(false);
   });
 
   it('10. missing cascade receipt checker alarms after the configured window', () => {
