@@ -169,7 +169,12 @@ For each agent in the roster:
 1. Determine 2-5 role-appropriate goals based on their function and today's focus
 2. Write their `goals.json`:
    ```bash
-   cat > $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<agent>/goals.json << 'EOF'
+   WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<agent>/goals.json"
+   if ! CAT_BIN=$(command -v cat); then
+     echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+     exit 1
+   fi
+   if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
    {
      "focus": "role-specific focus derived from today's daily_focus",
      "goals": ["goal 1", "goal 2", "goal 3"],
@@ -178,6 +183,10 @@ For each agent in the roster:
      "updated_by": "$CTX_AGENT_NAME"
    }
    EOF
+   then
+     echo "ERROR: failed to write $WRITE_TARGET." >&2
+     exit 1
+   fi
    ```
 3. Regenerate GOALS.md:
    ```bash

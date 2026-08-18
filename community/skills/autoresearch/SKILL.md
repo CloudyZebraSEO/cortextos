@@ -128,11 +128,20 @@ Then create the cycle and surface directory:
 ```bash
 # Create surface directory and baseline file
 mkdir -p "experiments/surfaces/<metric>"
-cat > "experiments/surfaces/<metric>/current.md" << 'EOF'
+WRITE_TARGET="experiments/surfaces/<metric>/current.md"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 # <metric> — Baseline
 
 [Describe the current approach being tested]
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 
 # Register the cycle
 cortextos bus manage-cycle create $CTX_AGENT_NAME \

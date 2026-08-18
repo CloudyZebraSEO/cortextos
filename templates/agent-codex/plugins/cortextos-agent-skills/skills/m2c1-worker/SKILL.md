@@ -87,7 +87,12 @@ Workers write to `.claude/orchestration-*/` extensively. Set up permissions BEFO
 
 ```bash
 mkdir -p "$PROJECT_DIR/.claude"
-cat > "$PROJECT_DIR/.claude/settings.json" << 'SETTINGS'
+WRITE_TARGET="$PROJECT_DIR/.claude/settings.json"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'SETTINGS'
 {
   "permissions": {
     "allow": [
@@ -101,6 +106,10 @@ cat > "$PROJECT_DIR/.claude/settings.json" << 'SETTINGS'
   }
 }
 SETTINGS
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 ```
 
 If the file already exists (e.g., with MCP config), merge the permissions key into it rather than overwriting.
@@ -372,10 +381,19 @@ Do NOT assume tools work after installation. For each tool:
 grep -v "^#" "$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/.env" | cut -d= -f1
 
 # Write a .env file the worker can source
-cat > "$PROJECT_DIR/.env" << 'EOF'
+WRITE_TARGET="$PROJECT_DIR/.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 ANTHROPIC_API_KEY=<from org .env>
 GEMINI_API_KEY=<from org .env>
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 chmod 600 "$PROJECT_DIR/.env"
 
 # Tell the worker via bus to source it

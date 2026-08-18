@@ -57,11 +57,20 @@ cortextos add-agent <new_name> --template agent --org $CTX_ORG
 Get a Telegram bot token from the user (they must create via @BotFather). Get chat ID via getUpdates after user sends /start + any message.
 
 ```bash
-cat > "$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<new_name>/.env" << EOF
+WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<new_name>/.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 BOT_TOKEN=<token>
 CHAT_ID=<chat_id>
 ALLOWED_USER=<user_id>
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 chmod 600 "$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<new_name>/.env"
 ```
 
@@ -173,7 +182,12 @@ Write each file fresh. Do not copy-paste from source. Rewrite using extracted kn
 
 ```bash
 TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-cat > "$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<new_name>/goals.json" << EOF
+WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<new_name>/goals.json"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 {
   "focus": "<agent's core purpose, one sentence>",
   "goals": [
@@ -186,6 +200,10 @@ cat > "$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<new_name>/goals.json" << EOF
   "updated_by": "$CTX_AGENT_NAME"
 }
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 cortextos goals generate-md --agent <new_name> --org $CTX_ORG
 ```
 

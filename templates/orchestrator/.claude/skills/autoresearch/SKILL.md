@@ -131,11 +131,20 @@ If the user wants to set up a cycle, collect these 8 things:
 Then create the cycle and surface directory:
 ```bash
 mkdir -p "experiments/surfaces/<metric>"
-cat > "experiments/surfaces/<metric>/current.md" << 'EOF'
+WRITE_TARGET="experiments/surfaces/<metric>/current.md"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 # <metric> — Baseline
 
 [Describe the current approach being tested]
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 
 cortextos bus manage-cycle create $CTX_AGENT_NAME \
   --cycle "<metric_name>" \

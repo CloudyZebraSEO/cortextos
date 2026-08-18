@@ -67,11 +67,20 @@ cp -r "$CTX_FRAMEWORK_ROOT/templates/$TEMPLATE" \
 # Same getUpdates response: .result[0].message.from.id
 
 # Step 5: Write .env (CRITICAL - do this BEFORE cortextos enable)
-cat > "$CTX_FRAMEWORK_ROOT/orgs/$ORG/agents/$AGENT_NAME/.env" << EOF
+WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$ORG/agents/$AGENT_NAME/.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 BOT_TOKEN=<token from BotFather>
 CHAT_ID=<chat_id from getUpdates>
 ALLOWED_USER=<user_id from getUpdates>
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 chmod 600 "$CTX_FRAMEWORK_ROOT/orgs/$ORG/agents/$AGENT_NAME/.env"
 
 # Step 6: Update config.json
@@ -104,11 +113,20 @@ THEIR_USER_ID="<THEIR user_id>"
 cortextos add-agent "$AGENT_NAME" --template agent --org "$ORG"
 
 # Step 2: Write THEIR .env (CRITICAL - must be THEIR credentials)
-cat > "$CTX_FRAMEWORK_ROOT/orgs/$ORG/agents/$AGENT_NAME/.env" << EOF
+WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$ORG/agents/$AGENT_NAME/.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 BOT_TOKEN=$THEIR_BOT_TOKEN
 CHAT_ID=$THEIR_CHAT_ID
 ALLOWED_USER=$THEIR_USER_ID
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 chmod 600 "$CTX_FRAMEWORK_ROOT/orgs/$ORG/agents/$AGENT_NAME/.env"
 
 # Step 3: Enable

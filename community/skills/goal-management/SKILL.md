@@ -52,7 +52,12 @@ For each active agent, based on their role and today's daily focus:
 1. Determine 2-5 role-appropriate goals
 2. Write their `goals.json`:
    ```bash
-   cat > $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<agent>/goals.json << 'EOF'
+   WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<agent>/goals.json"
+   if ! CAT_BIN=$(command -v cat); then
+     echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+     exit 1
+   fi
+   if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
    {
      "focus": "role-specific focus derived from daily_focus",
      "goals": [
@@ -65,6 +70,10 @@ For each active agent, based on their role and today's daily focus:
      "updated_by": "$CTX_AGENT_NAME"
    }
    EOF
+   then
+     echo "ERROR: failed to write $WRITE_TARGET." >&2
+     exit 1
+   fi
    ```
 3. Regenerate GOALS.md from goals.json:
    ```bash
@@ -81,7 +90,12 @@ For each active agent, based on their role and today's daily focus:
 
 Write your orchestrator-level goals.json for today:
 ```bash
-cat > $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/$CTX_AGENT_NAME/goals.json << 'EOF'
+WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/$CTX_AGENT_NAME/goals.json"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 {
   "focus": "orchestrate today's work, cascade goals, monitor fleet",
   "goals": ["cascade goals to all agents", "send morning briefing", "monitor progress", "route approvals"],
@@ -90,6 +104,10 @@ cat > $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/$CTX_AGENT_NAME/goals.json << 'EO
   "updated_by": "$CTX_AGENT_NAME"
 }
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 cortextos goals generate-md --agent $CTX_AGENT_NAME --org $CTX_ORG
 ```
 
