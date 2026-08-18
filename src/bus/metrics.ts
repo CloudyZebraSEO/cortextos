@@ -7,6 +7,8 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, m
 import { join, basename, dirname } from 'path';
 import { execSync } from 'child_process';
 import { ensureDir } from '../utils/atomic.js';
+import { readCronsWithStatus } from './crons.js';
+import { evaluateHeartbeatStaleness } from '../utils/heartbeat-staleness.js';
 
 // --- Types ---
 
@@ -177,22 +179,24 @@ export function collectMetrics(ctxRoot: string, org?: string): MetricsReport {
       }
     }
 
-    // Check heartbeat staleness (stale if >5 hours old)
-    let heartbeatStale = true;
+    // Check heartbeat staleness against this agent's own enabled heartbeat
+    // cadence. Missing/unreadable schedule evidence fails closed.
+    let lastHeartbeat: unknown;
     const hbFile = join(ctxRoot, 'state', agent, 'heartbeat.json');
     if (existsSync(hbFile)) {
       try {
         const hb = JSON.parse(readFileSync(hbFile, 'utf-8'));
-        if (hb.last_heartbeat) {
-          const hbTime = new Date(hb.last_heartbeat).getTime();
-          const age = Date.now() - hbTime;
-          if (age < 5 * 60 * 60 * 1000) {
-            heartbeatStale = false;
-            agentsHealthy++;
-          }
-        }
-      } catch { /* stale by default */ }
+        lastHeartbeat = hb.last_heartbeat;
+      } catch { /* unavailable by default */ }
     }
+    const cronRegistry = readCronsWithStatus(agent, ctxRoot);
+    const heartbeatHealth = evaluateHeartbeatStaleness({
+      lastHeartbeat,
+      crons: cronRegistry.crons,
+      cronRegistryUnreadable: cronRegistry.corrupt,
+    });
+    const heartbeatStale = heartbeatHealth.stale;
+    if (!heartbeatStale) agentsHealthy++;
 
     agents[agent] = {
       tasks_completed: completed,

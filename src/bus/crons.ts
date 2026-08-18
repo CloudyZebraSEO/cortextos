@@ -66,8 +66,8 @@ const CRON_REGISTRY_AUDIT_FILENAME = 'cron-registry-audit.jsonl';
  * a path relative to process.cwd() so tests can supply their own root via
  * process.env.CTX_ROOT pointing to a tempdir.
  */
-function cronsFilePath(agentName: string): string {
-  const ctxRoot = process.env.CTX_ROOT ?? process.cwd();
+function cronsFilePath(agentName: string, explicitCtxRoot?: string): string {
+  const ctxRoot = explicitCtxRoot ?? process.env.CTX_ROOT ?? process.cwd();
   return join(ctxRoot, CRONS_DIRECTORY, agentName, CRONS_FILENAME);
 }
 
@@ -215,9 +215,12 @@ export interface CronsReadResult {
  * Use this in preference to {@link readCrons} when the caller needs to
  * distinguish "legitimately empty" from "catastrophic corruption" (see
  * {@link CronsReadResult}).
+ *
+ * @param ctxRoot Optional explicit framework root. Supplying it keeps callers
+ *                such as metrics collection independent of process-global env.
  */
-export function readCronsWithStatus(agentName: string): CronsReadResult {
-  const filePath = cronsFilePath(agentName);
+export function readCronsWithStatus(agentName: string, ctxRoot?: string): CronsReadResult {
+  const filePath = cronsFilePath(agentName, ctxRoot);
   if (!existsSync(filePath)) {
     return { crons: [], corrupt: false };
   }

@@ -13,6 +13,21 @@ describe('Sprint 5: Observability & Metrics', () => {
   const testDir = join(tmpdir(), `cortextos-sprint5-${Date.now()}`);
   const ctxRoot = join(testDir, 'ctx');
 
+  function writeHeartbeatCron(agent: string, schedule = '4h', enabled = true): void {
+    const cronDir = join(ctxRoot, '.cortextOS', 'state', 'agents', agent);
+    mkdirSync(cronDir, { recursive: true });
+    writeFileSync(join(cronDir, 'crons.json'), JSON.stringify({
+      updated_at: new Date().toISOString(),
+      crons: [{
+        name: 'heartbeat',
+        prompt: 'heartbeat',
+        schedule,
+        enabled,
+        created_at: '2026-08-01T00:00:00.000Z',
+      }],
+    }), 'utf-8');
+  }
+
   beforeEach(() => {
     mkdirSync(join(ctxRoot, 'config'), { recursive: true });
     mkdirSync(join(ctxRoot, 'state'), { recursive: true });
@@ -62,6 +77,7 @@ describe('Sprint 5: Observability & Metrics', () => {
       writeFileSync(join(stateDir, 'heartbeat.json'), JSON.stringify({
         last_heartbeat: new Date().toISOString(),
       }), 'utf-8');
+      writeHeartbeatCron('bot1');
 
       const report = collectMetrics(ctxRoot);
       expect(report.agents.bot1.heartbeat_stale).toBe(false);
@@ -77,6 +93,34 @@ describe('Sprint 5: Observability & Metrics', () => {
       const oldTime = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
       writeFileSync(join(stateDir, 'heartbeat.json'), JSON.stringify({
         last_heartbeat: oldTime,
+      }), 'utf-8');
+      writeHeartbeatCron('bot1', '1h');
+
+      const report = collectMetrics(ctxRoot);
+      expect(report.agents.bot1.heartbeat_stale).toBe(true);
+      expect(report.system.agents_healthy).toBe(0);
+    });
+
+    it('calibrates heartbeat staleness to a long-interval agent cron', () => {
+      writeFileSync(join(ctxRoot, 'config', 'enabled-agents.json'), JSON.stringify({ atlas: { enabled: true } }), 'utf-8');
+      const stateDir = join(ctxRoot, 'state', 'atlas');
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, 'heartbeat.json'), JSON.stringify({
+        last_heartbeat: new Date(Date.now() - 7.1 * 60 * 60 * 1000).toISOString(),
+      }), 'utf-8');
+      writeHeartbeatCron('atlas', '12h');
+
+      const report = collectMetrics(ctxRoot);
+      expect(report.agents.atlas.heartbeat_stale).toBe(false);
+      expect(report.system.agents_healthy).toBe(1);
+    });
+
+    it('fails closed when a fresh heartbeat has no configured heartbeat cron', () => {
+      writeFileSync(join(ctxRoot, 'config', 'enabled-agents.json'), JSON.stringify({ bot1: { enabled: true } }), 'utf-8');
+      const stateDir = join(ctxRoot, 'state', 'bot1');
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, 'heartbeat.json'), JSON.stringify({
+        last_heartbeat: new Date().toISOString(),
       }), 'utf-8');
 
       const report = collectMetrics(ctxRoot);
