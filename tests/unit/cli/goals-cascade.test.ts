@@ -556,6 +556,51 @@ describe('goals cascade — runCascade', () => {
     expect(existsSync(join(root, 'orgs', ORG, 'goals.json'))).toBe(false);
   });
 
+  it('9k. accepts the open-task population when every distinct assignee is present in roster', () => {
+    const roster = ['atlas', 'scribe'];
+    roster.forEach((name) => addAgent(name, true));
+    const atlasTask = makeTask('task_atlas', 'Atlas active task', 'atlas');
+    const scribeTask = makeTask('task_scribe', 'Scribe blocked task', 'scribe', 'blocked');
+    const input = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: {
+        atlas: { focus: 'atlas', goals: [`Continue ${atlasTask.id}`] },
+        scribe: { focus: 'scribe', goals: [`Continue ${scribeTask.id}`] },
+      },
+    });
+
+    const r = runCascade(root, {
+      input,
+      org: ORG,
+      dryRun: true,
+      trackedTasks: [atlasTask, scribeTask],
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.err).toEqual([]);
+    expect(r.out.join('\n')).not.toContain('missing from goals-cascade roster');
+  });
+
+  it.each([false, true])('9l. missing task assignee fails loud before writes (dryRun=%s)', (dryRun) => {
+    addAgent('aurex', true);
+    const input = writeStaging(happyStaging(['aurex']));
+    const before = readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8');
+    const omittedAgentTask = makeTask('task_atlas', 'Atlas task survives roster drift', 'atlas', 'blocked');
+
+    const r = runCascade(root, {
+      input,
+      org: ORG,
+      dryRun,
+      trackedTasks: [omittedAgentTask],
+    });
+
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('tracked task assignees missing from goals-cascade roster: atlas; no files written');
+    expect(r.err.join('\n')).not.toContain('tracked tasks missing from staged goals and standing list');
+    expect(readFileSync(join(agentDir('aurex'), 'goals.json'), 'utf-8')).toBe(before);
+    expect(existsSync(join(root, 'orgs', ORG, 'goals.json'))).toBe(false);
+  });
+
   it('10. missing cascade receipt checker alarms after the configured window', () => {
     const paths = makePaths('oracle');
     const expectedAt = '2026-07-18T12:00:00.000Z';

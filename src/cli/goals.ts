@@ -437,9 +437,18 @@ export function runCascade(
 
   // Coverage is a write precondition, not only a dry-run diagnostic. The CLI
   // always supplies a snapshot (or null when the store is unavailable).
-  const missingTrackedTasks = options.trackedTasks?.filter(
-    (task) => (task.status === 'in_progress' || task.status === 'blocked') && roster.includes(task.assigned_to),
-  ).filter((task) => {
+  const openTrackedTasks = options.trackedTasks?.filter(
+    (task) => task.status === 'in_progress' || task.status === 'blocked',
+  );
+  const missingRosterAssignees = [...new Set(
+    openTrackedTasks?.map((task) => task.assigned_to) ?? [],
+  )].filter((assignee) => !roster.includes(assignee)).sort((a, b) => a.localeCompare(b));
+  if (missingRosterAssignees.length > 0) {
+    return fail(
+      `tracked task assignees missing from goals-cascade roster: ${missingRosterAssignees.join(', ')}; no files written`,
+    );
+  }
+  const missingTrackedTasks = openTrackedTasks?.filter((task) => {
     const stagedAgent = staging.agents?.[task.assigned_to];
     return !taskHasGoalCorrespondence(task, stagedAgent?.goals ?? [], stagedAgent?.standing ?? []);
   }).sort((a, b) => a.assigned_to.localeCompare(b.assigned_to) || a.id.localeCompare(b.id));
