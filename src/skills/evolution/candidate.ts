@@ -325,36 +325,73 @@ export type ValidationTransitionResult = GateResult & {
   baseline: CandidateValidation;
   candidate: CandidateValidation;
   sourceRevertRed: boolean;
+  /**
+   * Identity of the subject this verdict is ABOUT. Without it the record is unattributable:
+   * two different candidates produced byte-identical evaluation artifacts (observed 2026-08-19 —
+   * three candidates all hashing to 9340eaee..., each cited as evidence in its own review manifest
+   * and hashed into its own consumer receipt, while distinguishing nothing).
+   * An artifact offered as evidence ABOUT something must name that thing inside itself; if two
+   * subjects can produce the same bytes, it is evidence about neither.
+   */
+  subject: ValidationSubject;
 };
+
+export interface ValidationSubject {
+  workspace: string;
+  baselinePath: string;
+  candidatePath: string;
+  /** sha256 of the actual bytes validated, or null when the file could not be read. */
+  baselineHash: string | null;
+  candidateHash: string | null;
+}
+
+function readSkillHash(skillDir: string): string | null {
+  const path = join(skillDir, 'SKILL.md');
+  if (!existsSync(path)) return null;
+  try {
+    return sha256(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
 
 export function evaluateValidationTransition(
   options: EvaluateValidationTransitionOptions,
 ): ValidationTransitionResult {
-  const baseline = options.validator(join(options.workspaceDir, 'baseline'));
-  const candidate = options.validator(join(options.workspaceDir, 'candidate'));
+  const baselineDir = join(options.workspaceDir, 'baseline');
+  const candidateDir = join(options.workspaceDir, 'candidate');
+  const baseline = options.validator(baselineDir);
+  const candidate = options.validator(candidateDir);
+  const subject: ValidationSubject = {
+    workspace: options.workspaceDir,
+    baselinePath: join('baseline', 'SKILL.md'),
+    candidatePath: join('candidate', 'SKILL.md'),
+    baselineHash: readSkillHash(baselineDir),
+    candidateHash: readSkillHash(candidateDir),
+  };
   let result: ValidationTransitionResult;
   if (baseline.state === 'unavailable' || candidate.state === 'unavailable') {
     result = {
       state: 'unavailable', code: 'VALIDATION_TRANSITION_UNAVAILABLE',
       reason: `baseline=${baseline.code}; candidate=${candidate.code}`,
-      baseline, candidate, sourceRevertRed: false,
+      baseline, candidate, sourceRevertRed: false, subject,
     };
   } else if (candidate.state !== 'pass') {
     result = {
       state: 'fail', code: 'CANDIDATE_VALIDATION_FAILED',
       reason: candidate.reason ?? candidate.code,
-      baseline, candidate, sourceRevertRed: false,
+      baseline, candidate, sourceRevertRed: false, subject,
     };
   } else if (baseline.state === 'fail') {
     result = {
       state: 'pass', code: 'VALIDATION_IMPROVED',
-      baseline, candidate, sourceRevertRed: true,
+      baseline, candidate, sourceRevertRed: true, subject,
     };
   } else {
     result = {
       state: 'inconclusive', code: 'NO_VALIDATION_DELTA',
       reason: 'Both baseline and candidate pass the structural validator.',
-      baseline, candidate, sourceRevertRed: false,
+      baseline, candidate, sourceRevertRed: false, subject,
     };
   }
   atomicWriteSync(join(options.workspaceDir, 'evaluation.json'), JSON.stringify({
@@ -362,6 +399,13 @@ export function evaluateValidationTransition(
     code: result.code,
     reason: result.reason,
     source_revert_red: result.sourceRevertRed,
+    subject: {
+      workspace: subject.workspace,
+      baseline_path: subject.baselinePath,
+      candidate_path: subject.candidatePath,
+      baseline_hash: subject.baselineHash,
+      candidate_hash: subject.candidateHash,
+    },
     baseline,
     candidate,
   }, null, 2));
