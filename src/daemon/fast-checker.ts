@@ -397,21 +397,30 @@ export class FastChecker {
     }
   }
 
-  /**
-   * Queue a formatted Telegram message for injection.
-   * Called by the daemon's Telegram handler.
-   */
-  queueTelegramMessage(formatted: string, dedupKey?: string): boolean {
-    // Stable pid = monotonic seq; the durable mirror lets a restart re-inject this message
-    // even though the daemon has already advanced the Telegram offset past it.
+  /** Persist a Telegram delivery without making it eligible for live injection. */
+  persistTelegramMessage(formatted: string, dedupKey: string): boolean {
+    for (const entry of this.pendingTgDurable.values()) {
+      if (entry.dedupKey !== dedupKey) continue;
+      if (entry.formatted !== formatted) {
+        this.log(`CRITICAL: Telegram delivery key ${dedupKey} was reused with different content`);
+        return false;
+      }
+      return true;
+    }
+
     const pid = `tg-${++this.pendingTgSeq}`;
     const persisted = this.persistPendingTelegram({ pid, formatted, dedupKey });
-    // Always enqueue in memory so the running process still injects (best effort). If the
-    // durable write failed, the only residual loss window is a crash before injection on
-    // THIS run — logged CRITICAL above. The full fail-closed path (persist before the
-    // upstream offset/archive ack) is tracked as a follow-up.
-    this.telegramMessages.push({ formatted, ackIds: [], dedupKey, pid });
+    if (!persisted) this.pendingTgDurable.delete(pid);
     return persisted;
+  }
+
+  /** Make a previously persisted Telegram delivery eligible for live injection. */
+  activateTelegramMessage(dedupKey: string): void {
+    const pending = [...this.pendingTgDurable.entries()].find(([, entry]) => entry.dedupKey === dedupKey);
+    if (!pending) throw new Error(`No persisted Telegram delivery for ${dedupKey}`);
+    const [pid, entry] = pending;
+    if (this.telegramMessages.some(message => message.pid === pid)) return;
+    this.telegramMessages.push({ formatted: entry.formatted, ackIds: [], dedupKey, pid });
   }
 
   /**
@@ -1660,10 +1669,15 @@ Reply using: cortextos bus send-telegram ${chatId} '<your reply>'
    */
   isDuplicate(text: string): boolean {
     const hash = this.hashMessage(text);
-    if (this.seenHashes.has(hash)) return true;
+    return this.seenHashes.has(hash);
+  }
+
+  /** Persist an explicit dedup commit after authoritative handling succeeds. */
+  markSeen(text: string): void {
+    const hash = this.hashMessage(text);
+    if (this.seenHashes.has(hash)) return;
     this.seenHashes.add(hash);
     this.saveDedupHashes();
-    return false;
   }
 
   /**

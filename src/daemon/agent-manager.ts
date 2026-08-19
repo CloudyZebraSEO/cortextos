@@ -1232,6 +1232,20 @@ export class AgentManager {
       const REJECT_ALERT_THRESHOLD = 3;
       const REJECT_ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 
+      const commitTelegramDelivery = (formatted: string, key: string, archive?: () => void): void => {
+        if (!checker.persistTelegramMessage(formatted, key)) {
+          throw new TelegramDeliveryCommitError(key);
+        }
+        try {
+          archive?.();
+          checker.markSeen(key);
+          checker.activateTelegramMessage(key);
+        } catch (err) {
+          if (err instanceof TelegramDeliveryCommitError) throw err;
+          throw new TelegramDeliveryCommitError(key, err);
+        }
+      };
+
       currentPoller.onMessage(async (msg, updateId) => {
         if (isActivityChat(msg.chat?.id)) {
           const from = stripControlChars(msg.from?.first_name || msg.from?.username || 'Unknown');
@@ -1292,7 +1306,9 @@ export class AgentManager {
         // inbound messages on a window where Eros replied to multiple
         // agents — the JSONL had the data but it never reached the
         // event log.
-        recordInboundTelegram(paths, this.ctxRoot, name, resolvedOrg, from, msg, log);
+        const archiveInbound = () => {
+          recordInboundTelegram(paths, this.ctxRoot, name, resolvedOrg, from, msg, log);
+        };
 
         // Check for media messages (photo, document, voice, audio, video, video_note)
         const isMedia = !!(msg.photo || msg.document || msg.voice || msg.audio || msg.video || msg.video_note);
@@ -1305,7 +1321,7 @@ export class AgentManager {
               log('Media processing returned null - falling back to text format');
               const text = stripControlChars(msg.caption || '');
               const formatted = FastChecker.formatTelegramTextMessage(from, effectiveChatId, text, this.frameworkRoot);
-              checker.queueTelegramMessage(formatted, deliveryKey);
+              commitTelegramDelivery(formatted, deliveryKey, archiveInbound);
               return;
             }
 
@@ -1333,12 +1349,13 @@ export class AgentManager {
             }
 
             log(`Media message received: type=${media.type}, path=${media.image_path || media.file_path}`);
-            checker.queueTelegramMessage(formatted, deliveryKey);
+            commitTelegramDelivery(formatted, deliveryKey, archiveInbound);
           } catch (err) {
+            if (err instanceof TelegramDeliveryCommitError) throw err;
             log(`Media processing error: ${err} - falling back to text format`);
             const text = stripControlChars(msg.caption || '');
             const formatted = FastChecker.formatTelegramTextMessage(from, effectiveChatId, text, this.frameworkRoot);
-            checker.queueTelegramMessage(formatted, deliveryKey);
+            commitTelegramDelivery(formatted, deliveryKey, archiveInbound);
           }
           return;
         }
@@ -1360,14 +1377,12 @@ export class AgentManager {
           recentHistory,
         );
 
-        checker.queueTelegramMessage(formatted, deliveryKey);
+        commitTelegramDelivery(formatted, deliveryKey, archiveInbound);
       });
 
-      currentPoller.onCallback((query, updateId) => {
+      currentPoller.onCallback(async (query, updateId) => {
         if (isActivityChat(query.message?.chat?.id)) {
-          checker.handleActivityCallback(query, telegramApi).catch(err => {
-            log(`Activity-channel callback error: ${err}`);
-          });
+          await checker.handleActivityCallback(query, telegramApi);
           return;
         }
 
@@ -1378,9 +1393,8 @@ export class AgentManager {
         }
         // Route to fast-checker for hook response handling (perm_allow/deny, askopt, etc.)
         // handleCallback writes hook-response files and edits Telegram messages
-        checker.handleCallback(query, callbackKey).catch(err => {
-          log(`Callback handling error: ${err}`);
-        });
+        await checker.handleCallback(query, callbackKey);
+        checker.markSeen(callbackKey);
       });
 
       currentPoller.onReaction((reaction, updateId) => {
@@ -1434,7 +1448,7 @@ export class AgentManager {
           reaction.old_reaction ?? [],
           reaction.new_reaction ?? [],
         );
-        checker.queueTelegramMessage(formatted, reactionKey);
+        commitTelegramDelivery(formatted, reactionKey);
       });
 
       // Wrap poller.start() in a restart loop. Tier 1 exits on bounded
@@ -1605,12 +1619,10 @@ export class AgentManager {
       initialEntry.activityPollerLiveness = this.createPollerLiveness();
     }
 
-    activityPoller.onCallback((query) => {
+    activityPoller.onCallback(async (query) => {
       const entry = this.agents.get(name);
       if (!entry) return;
-      entry.checker.handleActivityCallback(query, activityApi).catch((err) => {
-        log(`Activity-channel callback error: ${err}`);
-      });
+      await entry.checker.handleActivityCallback(query, activityApi);
     });
 
     // Best-effort message logger — activity channel is primarily outbound
@@ -2201,6 +2213,14 @@ export function buildReplyContext(
 function telegramMessageDeliveryKey(msg: TelegramMessage, updateId?: number): string {
   if (typeof updateId === 'number') return `telegram-update:${updateId}`;
   return `telegram-message:${String(msg.chat?.id ?? '')}:${msg.message_id}`;
+}
+
+class TelegramDeliveryCommitError extends Error {
+  constructor(key: string, cause?: unknown) {
+    const suffix = cause === undefined ? '' : `: ${cause instanceof Error ? cause.message : String(cause)}`;
+    super(`Failed to commit Telegram delivery ${key}${suffix}`);
+    this.name = 'TelegramDeliveryCommitError';
+  }
 }
 
 function telegramCallbackDeliveryKey(query: TelegramCallbackQuery, updateId: number): string {

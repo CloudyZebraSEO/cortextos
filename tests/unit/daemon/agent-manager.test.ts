@@ -11,13 +11,20 @@ import {
 } from '../../../src/daemon/agent-manager.js';
 
 const mockRuntime = vi.hoisted(() => ({
+  events: [] as string[],
+  archiveError: null as Error | null,
+  queueResult: true,
+  callbackFailuresRemaining: 0,
   checkers: [] as Array<{
     seen: Set<string>;
     queued: string[];
     callbacks: unknown[];
     activityCallbacks: unknown[];
     isDuplicate: (text: string) => boolean;
-    queueTelegramMessage: (formatted: string) => void;
+    markSeen: (text: string) => void;
+    persistTelegramMessage: (formatted: string, dedupKey: string) => boolean;
+    activateTelegramMessage: (dedupKey: string) => void;
+    queueTelegramMessage: (formatted: string, dedupKey: string) => boolean;
     handleCallback: (query: unknown) => Promise<void>;
     handleActivityCallback: (query: unknown) => Promise<void>;
     start: () => Promise<void>;
@@ -63,18 +70,35 @@ vi.mock('../../../src/daemon/fast-checker.js', () => ({
     queued: string[] = [];
     callbacks: unknown[] = [];
     activityCallbacks: unknown[] = [];
+    persisted = new Map<string, string>();
     constructor() {
       mockRuntime.checkers.push(this);
     }
     isDuplicate(text: string) {
-      if (this.seen.has(text)) return true;
-      this.seen.add(text);
-      return false;
+      return this.seen.has(text);
     }
-    queueTelegramMessage(formatted: string) {
+    markSeen(text: string) {
+      this.seen.add(text);
+      mockRuntime.events.push('mark');
+    }
+    persistTelegramMessage(formatted: string, dedupKey: string) {
+      mockRuntime.events.push('persist');
+      if (!mockRuntime.queueResult) return false;
+      this.persisted.set(dedupKey, formatted);
+      return true;
+    }
+    activateTelegramMessage(dedupKey: string) {
+      mockRuntime.events.push('activate');
+      const formatted = this.persisted.get(dedupKey);
+      if (formatted === undefined) throw new Error(`missing persisted Telegram delivery: ${dedupKey}`);
       this.queued.push(formatted);
     }
     async handleCallback(query: unknown) {
+      mockRuntime.events.push('callback');
+      if (mockRuntime.callbackFailuresRemaining > 0) {
+        mockRuntime.callbackFailuresRemaining -= 1;
+        throw new Error('callback failed');
+      }
       this.callbacks.push(query);
     }
     async handleActivityCallback(query: unknown) {
@@ -94,6 +118,18 @@ vi.mock('../../../src/daemon/fast-checker.js', () => ({
     }
   },
 }));
+
+vi.mock('../../../src/telegram/logging.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/telegram/logging.js')>();
+  return {
+    ...actual,
+    recordInboundTelegram: (...args: Parameters<typeof actual.recordInboundTelegram>) => {
+      mockRuntime.events.push('archive');
+      if (mockRuntime.archiveError) throw mockRuntime.archiveError;
+      return actual.recordInboundTelegram(...args);
+    },
+  };
+});
 
 // Mock Telegram so we don't try to make HTTP calls.
 vi.mock('../../../src/telegram/api.js', () => ({
@@ -380,6 +416,10 @@ describe('AgentManager Telegram inbound delivery-id dedup', () => {
   beforeEach(async () => {
     mockRuntime.checkers.length = 0;
     mockRuntime.pollers.length = 0;
+    mockRuntime.events.length = 0;
+    mockRuntime.archiveError = null;
+    mockRuntime.queueResult = true;
+    mockRuntime.callbackFailuresRemaining = 0;
     testDir = mkdtempSync(join(tmpdir(), 'cortextos-am-delivery-dedup-'));
     instanceId = `delivery-dedup-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     managerCtxRoot = join(testDir, 'instance');
@@ -446,6 +486,50 @@ describe('AgentManager Telegram inbound delivery-id dedup', () => {
     expect(archiveLines()).toHaveLength(1);
   });
 
+  it('fails before archive, mark, and live enqueue when durable queue persistence fails', async () => {
+    const poller = mockRuntime.pollers.at(-1)!;
+    const checker = mockRuntime.checkers.at(-1)!;
+    mockRuntime.queueResult = false;
+
+    await expect(poller.messageHandler!(message(2473, 'retry me'), 9003)).rejects.toThrow();
+
+    expect(mockRuntime.events).toEqual(['persist']);
+    expect(checker.seen.size).toBe(0);
+    expect(checker.queued).toEqual([]);
+    expect(archiveLines()).toEqual([]);
+
+    mockRuntime.queueResult = true;
+    mockRuntime.events.length = 0;
+    await poller.messageHandler!(message(2473, 'retry me'), 9003);
+
+    expect(mockRuntime.events).toEqual(['persist', 'archive', 'mark', 'activate']);
+    expect(checker.queued).toEqual(['TEXT:retry me\n']);
+    expect(checker.seen).toContain('telegram-update:9003');
+    expect(archiveLines()).toHaveLength(1);
+  });
+
+  it('archives after persistence and before the irreversible dedup mark', async () => {
+    const poller = mockRuntime.pollers.at(-1)!;
+    const checker = mockRuntime.checkers.at(-1)!;
+
+    await poller.messageHandler!(message(2474, 'ordered'), 9004);
+
+    expect(mockRuntime.events).toEqual(['persist', 'archive', 'mark', 'activate']);
+    expect(checker.seen).toContain('telegram-update:9004');
+    expect(checker.queued).toEqual(['TEXT:ordered\n']);
+  });
+
+  it('does not mark when archive fails after persistence', async () => {
+    const poller = mockRuntime.pollers.at(-1)!;
+    const checker = mockRuntime.checkers.at(-1)!;
+    mockRuntime.archiveError = new Error('archive failed');
+
+    await expect(poller.messageHandler!(message(2475, 'archive retry'), 9005)).rejects.toThrow('archive failed');
+
+    expect(mockRuntime.events).toEqual(['persist', 'archive']);
+    expect(checker.seen.size).toBe(0);
+  });
+
   it('prefers update_id over chat/message_id when deriving Telegram delivery ids', async () => {
     const poller = mockRuntime.pollers.at(-1)!;
     const checker = mockRuntime.checkers.at(-1)!;
@@ -500,6 +584,22 @@ describe('AgentManager Telegram inbound delivery-id dedup', () => {
 
     expect(checker.callbacks).toHaveLength(1);
     expect(checker.queued).toHaveLength(1);
+  });
+
+  it('awaits callbacks and marks only after successful handling', async () => {
+    const poller = mockRuntime.pollers.at(-1)!;
+    const checker = mockRuntime.checkers.at(-1)!;
+    const callback = { id: 'cb-retry', from: { id: 42, first_name: 'Steven' }, data: 'approve' };
+    mockRuntime.callbackFailuresRemaining = 1;
+
+    await expect(poller.callbackHandler!(callback, 9200)).rejects.toThrow('callback failed');
+    expect(checker.seen.size).toBe(0);
+    expect(checker.callbacks).toEqual([]);
+
+    await poller.callbackHandler!(callback, 9200);
+    expect(mockRuntime.events).toEqual(['callback', 'callback', 'mark']);
+    expect(checker.callbacks).toEqual([callback]);
+    expect(checker.seen).toContain('telegram-callback:9200:cb-retry');
   });
 });
 

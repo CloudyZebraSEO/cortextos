@@ -82,6 +82,11 @@ function writeInboxMessage(paths: BusPaths, id: string, text = 'hello from inbox
   writeFileSync(join(paths.inbox, `2-1781320000000-from-atlas-${id}.json`), JSON.stringify(message));
 }
 
+function stageTelegram(checker: FastChecker, formatted: string, dedupKey = `test:${formatted}`): void {
+  expect(checker.persistTelegramMessage(formatted, dedupKey)).toBe(true);
+  checker.activateTelegramMessage(dedupKey);
+}
+
 describe('FastChecker', () => {
   let testDir: string;
   let paths: BusPaths;
@@ -427,7 +432,7 @@ describe('FastChecker', () => {
         .mockReturnValueOnce({ ok: false, code: 'NOT_RUNNING', message: 'agent stopped' })
         .mockReturnValueOnce({ ok: true });
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('first\n');
+      stageTelegram(checker, 'first\n');
 
       await (checker as any).pollCycle();
       expect((checker as any).telegramMessages.map((m: any) => m.formatted)).toEqual(['first\n']);
@@ -446,7 +451,7 @@ describe('FastChecker', () => {
         message: 'content matches MessageDedup hash window',
       });
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('dupe\n');
+      stageTelegram(checker, 'dupe\n');
 
       await (checker as any).pollCycle();
 
@@ -461,7 +466,7 @@ describe('FastChecker', () => {
       // inbox/cron traffic still waits — see the next two tests, the fence.)
       const agent = createMockAgent();
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('interrupt\n');
+      stageTelegram(checker, 'interrupt\n');
       (checker as any).lastMessageInjectedAt = Date.now(); // agent mid-turn / active
 
       await (checker as any).pollCycle();
@@ -478,7 +483,7 @@ describe('FastChecker', () => {
       // this fails.
       const agent = createMockAgent();
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('user-interrupt\n');
+      stageTelegram(checker, 'user-interrupt\n');
       writeInboxMessage(paths, 'bg1', 'background agent message');
       (checker as any).lastMessageInjectedAt = Date.now(); // active
 
@@ -570,8 +575,8 @@ describe('FastChecker', () => {
         .mockReturnValueOnce({ ok: false, code: 'NOT_RUNNING', message: 'agent stopped' })
         .mockReturnValueOnce({ ok: true });
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('one\n');
-      checker.queueTelegramMessage('two\n');
+      stageTelegram(checker, 'one\n');
+      stageTelegram(checker, 'two\n');
 
       await (checker as any).pollCycle();
       await (checker as any).pollCycle();
@@ -587,7 +592,7 @@ describe('FastChecker', () => {
         })
         .mockReturnValueOnce({ ok: true });
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('survive\n');
+      stageTelegram(checker, 'survive\n');
 
       await (checker as any).pollCycle();
       expect((checker as any).telegramMessages.map((m: any) => m.formatted)).toEqual(['survive\n']);
@@ -601,10 +606,10 @@ describe('FastChecker', () => {
     it('passes delivery ids as the downstream injection dedup key', async () => {
       const agent = createMockAgent();
       const checker = new FastChecker(agent, paths, '/tmp/framework');
-      checker.queueTelegramMessage('repeat\n', 'telegram-update:9001');
+      stageTelegram(checker, 'repeat\n', 'telegram-update:9001');
       await (checker as any).pollCycle();
       writeFileSync(join(paths.stateDir, 'last_idle.flag'), String(Math.floor(Date.now() / 1000) + 1));
-      checker.queueTelegramMessage('repeat\n', 'telegram-update:9002');
+      stageTelegram(checker, 'repeat\n', 'telegram-update:9002');
       await (checker as any).pollCycle();
 
       expect(agent.injectMessageDetailed).toHaveBeenCalledTimes(2);
@@ -666,6 +671,7 @@ describe('FastChecker', () => {
       const checker = new FastChecker(createMockAgent(), paths, '/tmp/framework');
 
       expect(checker.isDuplicate('telegram-update:9001')).toBe(false);
+      checker.markSeen('telegram-update:9001');
       expect(checker.isDuplicate('telegram-update:9001')).toBe(true);
       expect(readFileSync(dedupPath, 'utf-8')).toContain('cortextos-fastchecker-dedup:v2-delivery-id');
     });
