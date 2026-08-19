@@ -188,15 +188,83 @@ describe('goals cascade — runCascade', () => {
     });
   });
 
-  it('6. re-run immediately → idempotent, still exit 0', () => {
-    const roster = ['aurex', 'oracle', 'codex'];
-    roster.forEach((n) => addAgent(n));
-    const input = writeStaging(happyStaging(roster));
+  it('6a. legacy goals initialize separate semantic-content metadata without changing GOALS.md liveness', () => {
+    addAgent('codex');
+    const goalsPath = join(agentDir('codex'), 'goals.json');
+    writeFileSync(goalsPath, JSON.stringify({
+      focus: 'focus codex',
+      goals: ['g1 codex', 'g2 codex'],
+      standing: [],
+      bottleneck: '',
+      updated_at: '2020-01-01T00:00:00.000Z',
+      updated_by: 'cascade',
+    }));
+    const goalsMdPath = join(agentDir('codex'), 'GOALS.md');
+    writeFileSync(goalsMdPath, '# Goals\nlegacy\n');
+    const fixedMtime = new Date('2020-01-01T00:00:00Z');
+    utimesSync(goalsMdPath, fixedMtime, fixedMtime);
 
+    const result = runCascade(root, {
+      input: writeStaging(happyStaging(['codex'])),
+      org: ORG,
+      trackedTasks: [],
+    });
+
+    expect(result.exitCode).toBe(0);
+    const current = JSON.parse(readFileSync(goalsPath, 'utf-8'));
+    expect(current.content_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(current.content_changed_at).toBe(current.updated_at);
+    expect(statSync(goalsMdPath).mtimeMs).toBeGreaterThan(fixedMtime.getTime());
+    expect(readFileSync(goalsMdPath, 'utf-8')).toContain(`${current.updated_at} (by cascade)`);
+  });
+
+  it('6b. unchanged semantic goals preserve content metadata while GOALS.md still restamps for liveness', () => {
+    addAgent('codex');
+    const input = writeStaging(happyStaging(['codex']));
     expect(runCascade(root, { input, org: ORG, trackedTasks: [] }).exitCode).toBe(0);
-    const r2 = runCascade(root, { input, org: ORG, trackedTasks: [] });
-    expect(r2.exitCode).toBe(0);
-    expect(r2.out.join('\n')).toMatch(/verified all fresh/);
+
+    const goalsPath = join(agentDir('codex'), 'goals.json');
+    const first = JSON.parse(readFileSync(goalsPath, 'utf-8'));
+    const stableContentChangedAt = '2020-01-01T00:00:00.000Z';
+    first.content_changed_at = stableContentChangedAt;
+    writeFileSync(goalsPath, JSON.stringify(first));
+    const goalsMdPath = join(agentDir('codex'), 'GOALS.md');
+    const fixedMtime = new Date('2020-01-01T00:00:00Z');
+    utimesSync(goalsMdPath, fixedMtime, fixedMtime);
+
+    const rerun = runCascade(root, { input, org: ORG, trackedTasks: [] });
+
+    expect(rerun.exitCode).toBe(0);
+    const second = JSON.parse(readFileSync(goalsPath, 'utf-8'));
+    expect(second.content_sha256).toBe(first.content_sha256);
+    expect(second.content_changed_at).toBe(stableContentChangedAt);
+    expect(statSync(goalsMdPath).mtimeMs).toBeGreaterThan(fixedMtime.getTime());
+    expect(readFileSync(goalsMdPath, 'utf-8')).toContain(`${second.updated_at} (by cascade)`);
+  });
+
+  it('6c. changed semantic goals change the content hash and advance content_changed_at', () => {
+    addAgent('codex');
+    const initialInput = writeStaging(happyStaging(['codex']));
+    expect(runCascade(root, { input: initialInput, org: ORG, trackedTasks: [] }).exitCode).toBe(0);
+
+    const goalsPath = join(agentDir('codex'), 'goals.json');
+    const first = JSON.parse(readFileSync(goalsPath, 'utf-8'));
+    first.content_changed_at = '2020-01-01T00:00:00.000Z';
+    writeFileSync(goalsPath, JSON.stringify(first));
+    const changedInput = writeStaging({
+      daily_focus: 'ship the thing today',
+      agents: { codex: { focus: 'changed focus codex', goals: ['g1 codex', 'new goal codex'], bottleneck: '' } },
+    });
+
+    const changed = runCascade(root, { input: changedInput, org: ORG, trackedTasks: [] });
+
+    expect(changed.exitCode).toBe(0);
+    const second = JSON.parse(readFileSync(goalsPath, 'utf-8'));
+    expect(second.content_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(second.content_sha256).not.toBe(first.content_sha256);
+    expect(second.content_changed_at).toBe(second.updated_at);
+    expect(second.content_changed_at).not.toBe('2020-01-01T00:00:00.000Z');
+    expect(readFileSync(join(agentDir('codex'), 'GOALS.md'), 'utf-8')).toContain('2. new goal codex');
   });
 
   it('7. atomicity: a failed cascade leaves pre-existing goals.json intact + valid (no partial/corrupt)', () => {

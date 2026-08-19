@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { logEvent } from '../bus/event.js';
@@ -10,6 +11,7 @@ import { resolvePaths } from '../utils/paths.js';
 const NAME_RE = /^[A-Za-z0-9_-]+$/;
 const TASK_ID_RE = /^task_[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const CONTENT_SHA256_RE = /^[a-f0-9]{64}$/;
 const DEFAULT_STANDING_STALE_DAYS = 14;
 const DEFAULT_STANDING_RENEWAL_LIMIT = 3;
 
@@ -34,18 +36,18 @@ export interface GoalsData {
   goals?: Array<string | { title: string }>;
   standing?: StandingTaskEntry[];
   bottleneck?: string;
+  content_sha256?: string;
+  content_changed_at?: string;
   updated_at?: string;
   updated_by?: string;
 }
 
-/** Render GOALS.md text from a parsed goals.json object. */
-export function renderGoalsMd(agent: string, org: string, data: GoalsData): string {
+/** Render the exact GOALS.md prefix before the final `## Updated` heading. */
+function renderGoalsSemanticBody(agent: string, org: string, data: GoalsData): string {
   const goals = Array.isArray(data.goals) ? data.goals : [];
   const standing = Array.isArray(data.standing) ? data.standing : [];
   const focus = typeof data.focus === 'string' ? data.focus : '';
   const bottleneck = typeof data.bottleneck === 'string' ? data.bottleneck : '';
-  const updatedAt = typeof data.updated_at === 'string' ? data.updated_at : new Date().toISOString();
-  const updatedBy = typeof data.updated_by === 'string' ? data.updated_by : '';
 
   const lines: string[] = [
     '# Goals',
@@ -83,12 +85,24 @@ export function renderGoalsMd(agent: string, org: string, data: GoalsData): stri
     '## Bottleneck',
     bottleneck || '(none)',
     '',
-    '## Updated',
-    updatedBy ? `${updatedAt} (by ${updatedBy})` : updatedAt,
     '',
   );
 
   return lines.join('\n');
+}
+
+/** Render GOALS.md text from a parsed goals.json object. */
+export function renderGoalsMd(agent: string, org: string, data: GoalsData): string {
+  const updatedAt = typeof data.updated_at === 'string' ? data.updated_at : new Date().toISOString();
+  const updatedBy = typeof data.updated_by === 'string' ? data.updated_by : '';
+  const semanticBody = renderGoalsSemanticBody(agent, org, data);
+  const updatedLine = updatedBy ? `${updatedAt} (by ${updatedBy})` : updatedAt;
+  return `${semanticBody}## Updated\n${updatedLine}\n`;
+}
+
+/** Hash the deterministic semantic GOALS.md body, excluding run-liveness metadata. */
+function goalsContentSha256(agent: string, org: string, data: GoalsData): string {
+  return createHash('sha256').update(renderGoalsSemanticBody(agent, org, data), 'utf8').digest('hex');
 }
 
 /** Read an agent's goals.json + atomically (re)write its GOALS.md. Returns false if goals.json is missing/corrupt. */
@@ -520,15 +534,40 @@ export function runCascade(
 
   // 2) per staged agent — atomic goals.json + 3) regen GOALS.md
   for (const [name, a] of staged) {
-    const goalsJson = {
+    const goalsJsonPath = join(orgDir, 'agents', name, 'goals.json');
+    let priorGoals: GoalsData | null = null;
+    if (existsSync(goalsJsonPath)) {
+      try {
+        priorGoals = JSON.parse(readFileSync(goalsJsonPath, 'utf-8')) as GoalsData;
+      } catch {
+        priorGoals = null;
+      }
+    }
+
+    const semanticGoals: GoalsData = {
       focus: a.focus,
       goals: a.goals,
       standing: a.standing ?? [],
       bottleneck: typeof a.bottleneck === 'string' ? a.bottleneck : '',
+    };
+    const contentSha256 = goalsContentSha256(name, options.org, semanticGoals);
+    let contentChangedAt = nowIso;
+    if (priorGoals !== null
+      && typeof priorGoals.content_sha256 === 'string'
+      && CONTENT_SHA256_RE.test(priorGoals.content_sha256)
+      && priorGoals.content_sha256 === goalsContentSha256(name, options.org, priorGoals)
+      && priorGoals.content_sha256 === contentSha256
+      && isIsoTimestamp(priorGoals.content_changed_at)) {
+      contentChangedAt = priorGoals.content_changed_at;
+    }
+    const goalsJson: GoalsData = {
+      ...semanticGoals,
+      content_sha256: contentSha256,
+      content_changed_at: contentChangedAt,
       updated_at: nowIso,
       updated_by: 'cascade',
     };
-    atomicWriteSync(join(orgDir, 'agents', name, 'goals.json'), JSON.stringify(goalsJson, null, 2));
+    atomicWriteSync(goalsJsonPath, JSON.stringify(goalsJson, null, 2));
     regenGoalsMd(frameworkRoot, options.org, name);
   }
 
