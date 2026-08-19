@@ -207,7 +207,12 @@ Write the current roster to SYSTEM.md under `## Team Roster`:
 For each agent that exists but has an empty or stale `goals.json`:
 
 ```bash
-cat > "${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/<agent>/goals.json" << 'EOF'
+WRITE_TARGET="${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/<agent>/goals.json"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 {
   "focus": "initial role focus based on their agent type",
   "goals": ["goal 1 appropriate for their role", "goal 2"],
@@ -216,6 +221,10 @@ cat > "${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/<agent>/goals.json" << 'EOF'
   "updated_by": "$CTX_AGENT_NAME"
 }
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 cortextos goals generate-md --agent <agent> --org $CTX_ORG
 cortextos bus send-message <agent> normal "Your goals are set for today. Check GOALS.md and create tasks."
 ```
@@ -327,7 +336,12 @@ Update SOUL.md:
 Write your orchestrator-level goals.json (derived from org goals - do not ask the user):
 
 ```bash
-cat > "${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/$CTX_AGENT_NAME/goals.json" << 'EOF'
+WRITE_TARGET="${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/$CTX_AGENT_NAME/goals.json"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 {
   "focus": "orchestrate the team toward [north_star from org goals.json]",
   "goals": [
@@ -341,6 +355,10 @@ cat > "${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/$CTX_AGENT_NAME/goals.json" 
   "updated_by": "$CTX_AGENT_NAME"
 }
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 cortextos goals generate-md --agent $CTX_AGENT_NAME --org $CTX_ORG
 ```
 
@@ -497,11 +515,20 @@ cd "$CTX_FRAMEWORK_ROOT" && cortextos add-agent <analyst_name> --template analys
 # Write .env for the analyst
 # IMPORTANT: ALLOWED_USER must be the NUMERIC Telegram user ID (e.g. 1234567890), NOT a username.
 # Use the same user ID from your own .env (ORCH_USER_ID from Phase 6a setup).
-cat > "${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/<analyst_name>/.env" << EOF
+WRITE_TARGET="${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/<analyst_name>/.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 BOT_TOKEN=<token from user>
 CHAT_ID=<chat_id from getUpdates>
 ALLOWED_USER=<numeric user ID from getUpdates - same as your ORCH_USER_ID>
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 chmod 600 "${CTX_FRAMEWORK_ROOT}/orgs/${CTX_ORG}/agents/<analyst_name>/.env"
 
 cortextos start <analyst_name>

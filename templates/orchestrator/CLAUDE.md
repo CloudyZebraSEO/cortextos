@@ -171,9 +171,18 @@ If it requires domain expertise (code, content, email, research), delegate to th
 5. Enable it: `cortextos start <name>`
 6. **Write initial goals for the new agent** (you have authority to write other agents' goals.json):
    ```bash
-   cat > $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<name>/goals.json << 'EOF'
+   WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<name>/goals.json"
+   if ! CAT_BIN=$(command -v cat); then
+     echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+     exit 1
+   fi
+   if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
    {"focus":"initial role focus","goals":["goal 1","goal 2"],"bottleneck":"","updated_at":"ISO_TIMESTAMP","updated_by":"$CTX_AGENT_NAME"}
    EOF
+   then
+     echo "ERROR: failed to write $WRITE_TARGET." >&2
+     exit 1
+   fi
    cortextos goals generate-md --agent <name> --org $CTX_ORG
    ```
 7. **Hand off to the new agent for onboarding.** Tell the user via Telegram:

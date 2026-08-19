@@ -235,7 +235,12 @@ For each item:
 
 When you receive their response, initialize MEMORY.md with what you've learned:
 ```bash
-cat > "${CTX_AGENT_DIR}/MEMORY.md" << 'EOF'
+WRITE_TARGET="${CTX_AGENT_DIR}/MEMORY.md"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
 # Long-Term Memory
 
 ## External Context
@@ -244,6 +249,10 @@ cat > "${CTX_AGENT_DIR}/MEMORY.md" << 'EOF'
 ## Monitoring Baselines
 <what "healthy" looks like for this org based on their answers>
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 ```
 
 ## Part 5: Finalize

@@ -318,11 +318,20 @@ node dist/cli.js add-agent "${ORCH_NAME}" --template orchestrator --org "${ORG_N
 
 Write `.env` with credentials:
 ```bash
-cat > "orgs/${ORG_NAME}/agents/${ORCH_NAME}/.env" << EOF
+WRITE_TARGET="orgs/${ORG_NAME}/agents/${ORCH_NAME}/.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 BOT_TOKEN=${ORCH_BOT_TOKEN}
 CHAT_ID=${ORCH_CHAT_ID}
 ALLOWED_USER=${ORCH_USER_ID}
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 chmod 600 "orgs/${ORG_NAME}/agents/${ORCH_NAME}/.env"
 ```
 
@@ -394,13 +403,22 @@ PORT=3000
 
 Then update `dashboard.env` to match:
 ```bash
-cat > "${CTX_ROOT}/dashboard.env" << EOF
+WRITE_TARGET="${CTX_ROOT}/dashboard.env"
+if ! CAT_BIN=$(command -v cat); then
+  echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+  exit 1
+fi
+if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
 AUTH_SECRET=<keep existing from dashboard.env>
 ADMIN_USERNAME=<user's choice>
 ADMIN_PASSWORD=<user's choice>
 CTX_ROOT=${CTX_ROOT}
 CTX_FRAMEWORK_ROOT=${CTX_FRAMEWORK_ROOT}
 EOF
+then
+  echo "ERROR: failed to write $WRITE_TARGET." >&2
+  exit 1
+fi
 ```
 
 ### 7c. Build and start

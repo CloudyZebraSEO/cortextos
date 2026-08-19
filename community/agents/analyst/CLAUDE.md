@@ -214,10 +214,19 @@ cortextos bus submit-community-item <name> <type> "<description>"
 3. Create the agent:
    ```bash
    cp -r $CTX_FRAMEWORK_ROOT/templates/agent $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<name>
-   cat > $CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<name>/.env << EOF
+   WRITE_TARGET="$CTX_FRAMEWORK_ROOT/orgs/$CTX_ORG/agents/<name>/.env"
+   if ! CAT_BIN=$(command -v cat); then
+     echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+     exit 1
+   fi
+   if ! "$CAT_BIN" > "$WRITE_TARGET" << EOF
    BOT_TOKEN=<token>
    CHAT_ID=<chat_id>
    EOF
+   then
+     echo "ERROR: failed to write $WRITE_TARGET." >&2
+     exit 1
+   fi
    ```
 4. Enable it: `cortextos start <name>`
 5. **Hand off to the new agent for onboarding.** Tell the user via Telegram:

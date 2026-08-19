@@ -445,11 +445,20 @@ fi
     Then set up the cycle and cron. Read `plugins/cortextos-agent-skills/skills/autoresearch/SKILL.md` for the full setup commands. In brief:
     ```bash
     mkdir -p "$CTX_AGENT_DIR/experiments/surfaces/<metric>"
-    cat > "$CTX_AGENT_DIR/experiments/surfaces/<metric>/current.md" << 'EOF'
+    WRITE_TARGET="$CTX_AGENT_DIR/experiments/surfaces/<metric>/current.md"
+    if ! CAT_BIN=$(command -v cat); then
+      echo "ERROR: cat is unavailable; refusing to overwrite $WRITE_TARGET." >&2
+      exit 1
+    fi
+    if ! "$CAT_BIN" > "$WRITE_TARGET" << 'EOF'
     # <metric> Baseline
 
     [Current approach description]
     EOF
+    then
+      echo "ERROR: failed to write $WRITE_TARGET." >&2
+      exit 1
+    fi
 
     cortextos bus manage-cycle create $CTX_AGENT_NAME \
       --cycle "<metric_name>" \
