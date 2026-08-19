@@ -22,6 +22,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, mk
 import { join } from 'path';
 import { homedir } from 'os';
 import { execFile } from 'child_process';
+import { stripBom } from '../utils/strip-bom.js';
 
 const DEDUP_WINDOW_MS = 10 * 60 * 1000;         // 10 minutes
 const QUIET_HOUR_START_LA = 22;                 // 22:00 America/Los_Angeles
@@ -96,6 +97,114 @@ export function readMaxCrashesPerDay(agentDir: string | undefined): number | nul
   } catch {
     return null;
   }
+}
+
+export type CrashAlertRouteUnavailableReason =
+  | 'project_root_missing'
+  | 'org_missing'
+  | 'org_invalid'
+  | 'context_missing'
+  | 'context_unreadable'
+  | 'context_malformed'
+  | 'orchestrator_missing'
+  | 'orchestrator_invalid'
+  | 'registry_missing'
+  | 'registry_unreadable'
+  | 'registry_malformed'
+  | 'orchestrator_absent'
+  | 'orchestrator_disabled'
+  | 'orchestrator_org_mismatch';
+
+export type CrashAlertRoute =
+  | { status: 'ready'; recipients: [string] }
+  | { status: 'unavailable'; reason: CrashAlertRouteUnavailableReason };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Resolve the one authoritative crash-alert recipient from canonical files.
+ *
+ * This deliberately does not use resolveEnv().orchestrator, listAgents(), or
+ * readEnabledAgents(): those convenience readers either permit environment
+ * overrides, swallow corrupt evidence/default agents enabled, or mutate bad
+ * configuration by writing a backup. A correctness-bearing alert route must
+ * instead fail closed and preserve the exact unavailable reason.
+ */
+export function resolveCrashAlertRoute(opts: {
+  projectRoot: string;
+  ctxRoot: string;
+  org: string;
+}): CrashAlertRoute {
+  if (!opts.projectRoot) return { status: 'unavailable', reason: 'project_root_missing' };
+  if (!opts.org) return { status: 'unavailable', reason: 'org_missing' };
+  if (!/^[a-zA-Z0-9_-]+$/.test(opts.org)) {
+    return { status: 'unavailable', reason: 'org_invalid' };
+  }
+
+  const contextPath = join(opts.projectRoot, 'orgs', opts.org, 'context.json');
+  if (!existsSync(contextPath)) return { status: 'unavailable', reason: 'context_missing' };
+
+  let contextText: string;
+  try {
+    contextText = readFileSync(contextPath, 'utf-8');
+  } catch {
+    return { status: 'unavailable', reason: 'context_unreadable' };
+  }
+
+  let context: unknown;
+  try {
+    context = JSON.parse(stripBom(contextText));
+  } catch {
+    return { status: 'unavailable', reason: 'context_malformed' };
+  }
+  if (!isRecord(context)) return { status: 'unavailable', reason: 'context_malformed' };
+
+  const orchestrator = context.orchestrator;
+  if (orchestrator === undefined || orchestrator === null || orchestrator === '') {
+    return { status: 'unavailable', reason: 'orchestrator_missing' };
+  }
+  if (typeof orchestrator !== 'string' || !/^[a-z0-9_-]+$/.test(orchestrator)) {
+    return { status: 'unavailable', reason: 'orchestrator_invalid' };
+  }
+
+  const registryPath = join(opts.ctxRoot, 'config', 'enabled-agents.json');
+  if (!existsSync(registryPath)) return { status: 'unavailable', reason: 'registry_missing' };
+
+  let registryText: string;
+  try {
+    registryText = readFileSync(registryPath, 'utf-8');
+  } catch {
+    return { status: 'unavailable', reason: 'registry_unreadable' };
+  }
+
+  let registry: unknown;
+  try {
+    registry = JSON.parse(stripBom(registryText));
+  } catch {
+    return { status: 'unavailable', reason: 'registry_malformed' };
+  }
+  if (!isRecord(registry)) return { status: 'unavailable', reason: 'registry_malformed' };
+
+  const entry = registry[orchestrator];
+  if (!isRecord(entry)) return { status: 'unavailable', reason: 'orchestrator_absent' };
+  if (entry.enabled !== true) return { status: 'unavailable', reason: 'orchestrator_disabled' };
+  if (entry.org !== opts.org) return { status: 'unavailable', reason: 'orchestrator_org_mismatch' };
+
+  return { status: 'ready', recipients: [orchestrator] };
+}
+
+export function formatCrashAlertRoutingUnavailable(opts: {
+  timestamp: string;
+  agentName: string;
+  endType: string;
+  reason: CrashAlertRouteUnavailableReason;
+}): string {
+  return (
+    `${opts.timestamp} type=crash-alert-routing status=unavailable ` +
+    `reason=${opts.reason} agent=${opts.agentName} end_type=${opts.endType}\n`
+  );
 }
 
 /**
@@ -411,9 +520,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Real-crash agent alerts: notify chief + analyst on crash and daemon-crashed
-  // so silent failures get visibility on the bus, not just on Telegram. Gated
-  // by the same dedup window as the Telegram send (handled above), and skipped
+  // Real-crash agent alerts: notify the canonical org orchestrator on crash
+  // and daemon-crashed so silent failures get visibility on the bus, not just
+  // on Telegram. The recipient is accepted only when canonical context and
+  // the enabled-agent registry agree. Unavailable routing evidence is logged
+  // locally and skips the bus without aborting this best-effort hook.
+  // Gated by the same dedup window as the Telegram send (handled above), and skipped
   // for clean exits / planned restarts / rate-limit pauses. Hoisted above the
   // Telegram-credential gate so agents without BOT_TOKEN/CHAT_ID still reach
   // the bus (issue #317).
@@ -421,15 +533,31 @@ async function main(): Promise<void> {
     const agentDir = process.env.CTX_AGENT_DIR || process.cwd();
     const maxCrashes = readMaxCrashesPerDay(agentDir);
     const restartAttempted = maxCrashes === null || crashCount < maxCrashes;
-    notifyAgents({
-      agentName,
-      endType,
-      reason,
-      lastTask,
-      crashCount,
-      restartAttempted,
-      recipients: ['chief', 'analyst'],
+    const route = resolveCrashAlertRoute({
+      projectRoot: process.env.CTX_FRAMEWORK_ROOT || process.env.CTX_PROJECT_ROOT || '',
+      ctxRoot,
+      org: process.env.CTX_ORG || '',
     });
+    if (route.status === 'ready') {
+      notifyAgents({
+        agentName,
+        endType,
+        reason,
+        lastTask,
+        crashCount,
+        restartAttempted,
+        recipients: route.recipients,
+      });
+    } else {
+      try {
+        appendFileSync(join(logDir, 'crashes.log'), formatCrashAlertRoutingUnavailable({
+          timestamp: new Date().toISOString(),
+          agentName,
+          endType,
+          reason: route.reason,
+        }));
+      } catch { /* best-effort, never throw */ }
+    }
   }
 
   const botToken = process.env.BOT_TOKEN;

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { basename, join } from 'path';
 import { tmpdir } from 'os';
 
@@ -11,6 +11,8 @@ vi.mock('child_process', () => ({
 import {
   readMaxCrashesPerDay,
   notifyAgents,
+  resolveCrashAlertRoute,
+  formatCrashAlertRoutingUnavailable,
   classifyFromMarkers,
   detectClaudeApiTransientInLog,
 } from '../../../src/hooks/hook-crash-alert';
@@ -21,6 +23,125 @@ function busArgs(callIndex = 0): string[] {
   const busIdx = args.indexOf('bus');
   return busIdx >= 0 ? args.slice(busIdx) : args;
 }
+
+describe('resolveCrashAlertRoute', () => {
+  let tmp: string;
+  let projectRoot: string;
+  let ctxRoot: string;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'crash-route-'));
+    projectRoot = join(tmp, 'framework');
+    ctxRoot = join(tmp, 'runtime');
+    mkdirSync(join(projectRoot, 'orgs', 'aunnix'), { recursive: true });
+    mkdirSync(join(ctxRoot, 'config'), { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function writeContext(value: unknown, bom = false): void {
+    const text = JSON.stringify(value);
+    writeFileSync(join(projectRoot, 'orgs', 'aunnix', 'context.json'), `${bom ? '\uFEFF' : ''}${text}`, 'utf-8');
+  }
+
+  function writeRegistry(value: unknown, bom = false): void {
+    const text = JSON.stringify(value);
+    writeFileSync(join(ctxRoot, 'config', 'enabled-agents.json'), `${bom ? '\uFEFF' : ''}${text}`, 'utf-8');
+  }
+
+  function resolve() {
+    return resolveCrashAlertRoute({ projectRoot, ctxRoot, org: 'aunnix' });
+  }
+
+  it('fails closed when canonical root or org identity is unavailable or unsafe', () => {
+    expect(resolveCrashAlertRoute({ projectRoot: '', ctxRoot, org: 'aunnix' }))
+      .toEqual({ status: 'unavailable', reason: 'project_root_missing' });
+    expect(resolveCrashAlertRoute({ projectRoot, ctxRoot, org: '' }))
+      .toEqual({ status: 'unavailable', reason: 'org_missing' });
+    expect(resolveCrashAlertRoute({ projectRoot, ctxRoot, org: '../aunnix' }))
+      .toEqual({ status: 'unavailable', reason: 'org_invalid' });
+  });
+
+  it('accepts the canonical orchestrator only when context and enabled registry agree', () => {
+    writeContext({ orchestrator: 'aurex' }, true);
+    writeRegistry({ aurex: { enabled: true, org: 'aunnix' } }, true);
+    expect(resolve()).toEqual({ status: 'ready', recipients: ['aurex'] });
+  });
+
+  it('fails closed when canonical context is missing', () => {
+    writeRegistry({ aurex: { enabled: true, org: 'aunnix' } });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'context_missing' });
+  });
+
+  it('fails closed when canonical context is malformed', () => {
+    writeFileSync(join(projectRoot, 'orgs', 'aunnix', 'context.json'), '{bad', 'utf-8');
+    writeRegistry({ aurex: { enabled: true, org: 'aunnix' } });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'context_malformed' });
+    writeContext([]);
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'context_malformed' });
+  });
+
+  it('fails closed when the canonical orchestrator is missing or invalid', () => {
+    writeContext({ timezone: 'UTC' });
+    writeRegistry({ aurex: { enabled: true, org: 'aunnix' } });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'orchestrator_missing' });
+    writeContext({ orchestrator: '../aurex' });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'orchestrator_invalid' });
+  });
+
+  it('fails closed when the enabled-agent registry is missing', () => {
+    writeContext({ orchestrator: 'aurex' });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'registry_missing' });
+  });
+
+  it('fails closed when the enabled-agent registry is malformed or the wrong shape', () => {
+    writeContext({ orchestrator: 'aurex' });
+    writeFileSync(join(ctxRoot, 'config', 'enabled-agents.json'), '{bad', 'utf-8');
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'registry_malformed' });
+    writeRegistry([]);
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'registry_malformed' });
+  });
+
+  it('fails closed when the canonical orchestrator is absent or disabled', () => {
+    writeContext({ orchestrator: 'aurex' });
+    writeRegistry({ scout: { enabled: true, org: 'aunnix' } });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'orchestrator_absent' });
+    writeRegistry({ aurex: { enabled: false, org: 'aunnix' } });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'orchestrator_disabled' });
+  });
+
+  it('fails closed when the canonical orchestrator belongs to another org', () => {
+    writeContext({ orchestrator: 'aurex' });
+    writeRegistry({ aurex: { enabled: true, org: 'other' } });
+    expect(resolve()).toEqual({ status: 'unavailable', reason: 'orchestrator_org_mismatch' });
+  });
+
+  it('does not revive the legacy chief or analyst recipients', () => {
+    writeContext({ orchestrator: 'aurex' });
+    writeRegistry({
+      aurex: { enabled: true, org: 'aunnix' },
+      chief: { enabled: true, org: 'aunnix' },
+      analyst: { enabled: true, org: 'aunnix' },
+    });
+    expect(resolve()).toEqual({ status: 'ready', recipients: ['aurex'] });
+  });
+});
+
+describe('formatCrashAlertRoutingUnavailable', () => {
+  it('renders a typed append-only diagnostic for the exact unavailable reason', () => {
+    expect(formatCrashAlertRoutingUnavailable({
+      timestamp: '2026-08-19T09:00:00.000Z',
+      agentName: 'scout',
+      endType: 'crash',
+      reason: 'registry_malformed',
+    })).toBe(
+      '2026-08-19T09:00:00.000Z type=crash-alert-routing status=unavailable ' +
+      'reason=registry_malformed agent=scout end_type=crash\n',
+    );
+  });
+});
 
 describe('readMaxCrashesPerDay', () => {
   let tmp: string;
