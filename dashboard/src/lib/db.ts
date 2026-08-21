@@ -25,17 +25,25 @@ function createDatabase(): Database.Database {
   // processes (like Next.js build workers) hit SQLITE_BUSY immediately.
   db.pragma('busy_timeout = 10000');
 
-  // Switch to WAL mode (requires exclusive lock on the DB file).
-  // Guard against SQLITE_BUSY when multiple Next.js build workers open the DB
-  // simultaneously: if the switch fails, check whether another worker already
-  // succeeded. If so, continue; otherwise re-throw.
-  try {
-    db.pragma('journal_mode = WAL');
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException & { code?: string }).code !== 'SQLITE_BUSY') throw err;
-    const rows = db.pragma('journal_mode') as { journal_mode: string }[];
-    if (rows[0]?.journal_mode !== 'wal') throw err;
-    // Another worker already switched to WAL — we're fine.
+  // Switching to WAL requires an exclusive lock. SQLite does not consistently
+  // apply busy_timeout to this pragma, so parallel Next.js build workers can
+  // receive SQLITE_BUSY immediately. Retry the WAL pragma itself: once the
+  // winning worker commits the switch, the next attempt returns "wal" without
+  // requiring us to race a separate journal_mode read against that worker.
+  const walDeadline = Date.now() + 10000;
+  for (;;) {
+    try {
+      const rows = db.pragma('journal_mode = WAL') as { journal_mode: string }[];
+      if (rows[0]?.journal_mode !== 'wal') {
+        throw new Error(`failed to enable SQLite WAL mode: ${rows[0]?.journal_mode ?? 'no result'}`);
+      }
+      break;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException & { code?: string }).code !== 'SQLITE_BUSY' || Date.now() >= walDeadline) {
+        throw err;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
   }
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
