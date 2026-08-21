@@ -11,6 +11,43 @@ const DB_PATH = ctxRoot
   ? path.join(ctxRoot, 'dashboard', `cortextos-${instanceId}.db`)
   : path.join(process.cwd(), '.data', `cortextos-${instanceId}.db`);
 
+const DB_INIT_TIMEOUT_MS = 10000;
+const WAL_RETRY_INTERVAL_MS = 50;
+const walRetryCell = new Int32Array(new SharedArrayBuffer(4));
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function enableWalWithRetry(db: Database.Database): void {
+  // This deliberately blocks first-use initialization for at most 10 seconds.
+  // It applies in build workers and in the long-running server: serving against
+  // a half-initialized database is less safe than delaying startup.
+  const deadline = performance.now() + DB_INIT_TIMEOUT_MS;
+  let lastMode = 'unknown';
+
+  for (;;) {
+    try {
+      const rows = db.pragma('journal_mode = WAL') as { journal_mode: string }[];
+      lastMode = rows[0]?.journal_mode ?? 'no result';
+      if (lastMode === 'wal') return;
+      // Under contention SQLite may return the unchanged mode instead of
+      // throwing SQLITE_BUSY. That is the same retryable transition signal.
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException & { code?: string }).code !== 'SQLITE_BUSY') {
+        throw new Error(`SQLite WAL initialization failed: ${errorMessage(error)}`, { cause: error });
+      }
+      // This can also absorb SQLITE_BUSY from an unrelated long-lived writer;
+      // the monotonic deadline keeps that failure bounded and visible.
+    }
+
+    if (performance.now() >= deadline) {
+      throw new Error(`SQLite WAL initialization timed out; journal mode remained ${lastMode}`);
+    }
+    Atomics.wait(walRetryCell, 0, 0, WAL_RETRY_INTERVAL_MS);
+  }
+}
+
 function createDatabase(): Database.Database {
   // Ensure .data directory exists
   const dir = path.dirname(DB_PATH);
@@ -18,38 +55,27 @@ function createDatabase(): Database.Database {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  const db = new Database(DB_PATH, { timeout: 10000 });
+  const db = new Database(DB_PATH, { timeout: DB_INIT_TIMEOUT_MS });
 
   // Set busy_timeout BEFORE attempting any schema or pragma changes that
   // require write locks (e.g. WAL switch, CREATE TABLE). Without this, parallel
   // processes (like Next.js build workers) hit SQLITE_BUSY immediately.
-  db.pragma('busy_timeout = 10000');
+  db.pragma(`busy_timeout = ${DB_INIT_TIMEOUT_MS}`);
 
-  // Switching to WAL requires an exclusive lock. SQLite does not consistently
-  // apply busy_timeout to this pragma, so parallel Next.js build workers can
-  // receive SQLITE_BUSY immediately. Retry the WAL pragma itself: once the
-  // winning worker commits the switch, the next attempt returns "wal" without
-  // requiring us to race a separate journal_mode read against that worker.
-  const walDeadline = Date.now() + 10000;
-  for (;;) {
-    try {
-      const rows = db.pragma('journal_mode = WAL') as { journal_mode: string }[];
-      if (rows[0]?.journal_mode !== 'wal') {
-        throw new Error(`failed to enable SQLite WAL mode: ${rows[0]?.journal_mode ?? 'no result'}`);
-      }
-      break;
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException & { code?: string }).code !== 'SQLITE_BUSY' || Date.now() >= walDeadline) {
-        throw err;
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
+  // Switching to WAL requires an exclusive lock and does not consistently
+  // honor busy_timeout, so handle both legal contention signals explicitly.
+  enableWalWithRetry(db);
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
 
-  // Run schema initialization
-  initializeSchema(db);
+  // Serialize parallel build workers across the complete schema check. The
+  // immediate transaction acquires the write reservation before any worker can
+  // race table creation or the conditional ALTER TABLE.
+  try {
+    db.transaction(() => initializeSchema(db)).immediate();
+  } catch (error: unknown) {
+    throw new Error(`SQLite schema initialization failed: ${errorMessage(error)}`, { cause: error });
+  }
 
   return db;
 }
