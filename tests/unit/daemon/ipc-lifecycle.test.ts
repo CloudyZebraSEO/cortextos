@@ -18,6 +18,8 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { createConnection, Socket } from 'net';
+import { mkdirSync, rmSync } from 'fs';
+import { dirname } from 'path';
 import { IPCServer } from '../../../src/daemon/ipc-server';
 import type { AgentManager } from '../../../src/daemon/agent-manager';
 import { getIpcPath } from '../../../src/utils/paths';
@@ -32,6 +34,7 @@ const stubAgentManager = {} as AgentManager;
 // Track servers/sockets created per test for guaranteed teardown.
 let servers: IPCServer[] = [];
 let sockets: Socket[] = [];
+const unixInstanceDirs = new Set<string>();
 
 afterEach(async () => {
   for (const s of sockets) {
@@ -42,9 +45,21 @@ afterEach(async () => {
   }
   servers = [];
   sockets = [];
+  for (const instanceDir of unixInstanceDirs) {
+    rmSync(instanceDir, { recursive: true, force: true });
+  }
+  unixInstanceDirs.clear();
 });
 
 function makeServer(instanceId: string): IPCServer {
+  // Production daemon startup creates ~/.cortextos/<instanceId> before the
+  // IPC server binds. These direct-construction tests must reproduce that
+  // Unix filesystem-socket precondition; Windows named pipes need no parent.
+  if (process.platform !== 'win32') {
+    const instanceDir = dirname(getIpcPath(instanceId));
+    mkdirSync(instanceDir, { recursive: true, mode: 0o700 });
+    unixInstanceDirs.add(instanceDir);
+  }
   // probeRetryAttempts: 1 = the original single-probe behavior. These tests use
   // a REAL live first server, so the contender's probe sees a genuinely-live
   // owner and must reject immediately (the multi-attempt retry only matters for
