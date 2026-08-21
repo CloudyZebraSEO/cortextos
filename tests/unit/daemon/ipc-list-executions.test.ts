@@ -93,7 +93,8 @@ describe('list-cron-executions IPC — pagination + filter', () => {
     writeLogEntries('boris', entries);
 
     const { IPCServer } = await import('../../../src/daemon/ipc-server.js');
-    const server = new IPCServer(fakeAgentManager() as never);
+    // Never let a test object default to the live ~/.cortextos/default root.
+    const server = new IPCServer(fakeAgentManager() as never, 'ipc-list-executions-test');
 
     // Call handleRequest via the private method indirectly through getExecutionLogPage
     // Instead, test via the exported getExecutionLogPage in bus/crons.js
