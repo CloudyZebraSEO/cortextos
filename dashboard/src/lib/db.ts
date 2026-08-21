@@ -15,34 +15,39 @@ const DB_INIT_TIMEOUT_MS = 10000;
 const WAL_RETRY_INTERVAL_MS = 50;
 const walRetryCell = new Int32Array(new SharedArrayBuffer(4));
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? (error.stack ?? error.message) : String(error);
 }
 
 function enableWalWithRetry(db: Database.Database): void {
-  // This deliberately blocks first-use initialization for at most 10 seconds.
-  // It applies in build workers and in the long-running server: serving against
-  // a half-initialized database is less safe than delaying startup.
+  // This phase deliberately blocks first-use initialization for up to 10
+  // seconds. It applies in build workers and in the long-running server:
+  // serving against a half-initialized database is less safe than delaying
+  // startup. The full first-use ceiling is documented in createDatabase().
   const deadline = performance.now() + DB_INIT_TIMEOUT_MS;
-  let lastMode = 'unknown';
+  let lastOutcome = 'no WAL attempt completed';
 
   for (;;) {
     try {
       const rows = db.pragma('journal_mode = WAL') as { journal_mode: string }[];
-      lastMode = rows[0]?.journal_mode ?? 'no result';
+      const lastMode = rows[0]?.journal_mode;
       if (lastMode === 'wal') return;
+      lastOutcome = lastMode === undefined
+        ? 'pragma returned no rows'
+        : `pragma returned journal mode ${lastMode}`;
       // Under contention SQLite may return the unchanged mode instead of
       // throwing SQLITE_BUSY. That is the same retryable transition signal.
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException & { code?: string }).code !== 'SQLITE_BUSY') {
-        throw new Error(`SQLite WAL initialization failed: ${errorMessage(error)}`, { cause: error });
+        throw new Error(`SQLite WAL initialization failed: ${errorDetail(error)}`, { cause: error });
       }
+      lastOutcome = `pragma threw SQLITE_BUSY: ${errorDetail(error)}`;
       // This can also absorb SQLITE_BUSY from an unrelated long-lived writer;
       // the monotonic deadline keeps that failure bounded and visible.
     }
 
     if (performance.now() >= deadline) {
-      throw new Error(`SQLite WAL initialization timed out; journal mode remained ${lastMode}`);
+      throw new Error(`SQLite WAL initialization timed out; last outcome: ${lastOutcome}`);
     }
     Atomics.wait(walRetryCell, 0, 0, WAL_RETRY_INTERVAL_MS);
   }
@@ -55,6 +60,11 @@ function createDatabase(): Database.Database {
     fs.mkdirSync(dir, { recursive: true });
   }
 
+  // First use can block in three serial phases: opening the database (up to 10
+  // seconds), switching to WAL (up to another 10 seconds), and acquiring the
+  // immediate schema transaction (up to another 10 seconds, plus statement
+  // overhead). The deliberate composite startup ceiling is therefore roughly
+  // 20-30 seconds under sustained contention, not 10 seconds end-to-end.
   const db = new Database(DB_PATH, { timeout: DB_INIT_TIMEOUT_MS });
 
   // Set busy_timeout BEFORE attempting any schema or pragma changes that
@@ -74,7 +84,7 @@ function createDatabase(): Database.Database {
   try {
     db.transaction(() => initializeSchema(db)).immediate();
   } catch (error: unknown) {
-    throw new Error(`SQLite schema initialization failed: ${errorMessage(error)}`, { cause: error });
+    throw new Error(`SQLite schema initialization failed: ${errorDetail(error)}`, { cause: error });
   }
 
   return db;
