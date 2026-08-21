@@ -17,10 +17,12 @@ import {
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
-import { homedir } from 'os';
 import { join } from 'path';
 
 const tempDirs: string[] = [];
+const validatorFixture = join(
+  __dirname, '..', '..', 'fixtures', 'skill-evolution', 'quick-validate.mjs',
+);
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -203,15 +205,14 @@ describe('skill evolution candidate workspace', () => {
     expect(diff).toContain('+description: Improved skill');
   });
 
-  it('invokes the shipped skill-creator validator and preserves its rejection reason', () => {
+  it('invokes the repository-owned external validator and preserves its rejection reason', () => {
     const root = tempDir('skill-real-validator-');
     writeFileSync(join(root, 'SKILL.md'), `---\nname: bad_name\ndescription: Invalid name\n---\n`);
-    const validatorScript = join(
-      homedir(), '.codex', 'skills', '.system', 'skill-creator', 'scripts', 'quick_validate.py',
-    );
-
     const result = runExternalSkillValidator({
-      pythonExecutable: 'python', validatorScript, skillDir: root, timeoutMs: 10_000,
+      pythonExecutable: process.execPath,
+      validatorScript: validatorFixture,
+      skillDir: root,
+      timeoutMs: 10_000,
     });
 
     expect(result).toMatchObject({ state: 'fail', code: 'EXTERNAL_VALIDATION_FAILED', exitCode: 1 });

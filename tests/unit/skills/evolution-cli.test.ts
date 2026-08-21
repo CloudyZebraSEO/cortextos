@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRequire } from 'module';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { homedir, tmpdir } from 'os';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
 
 const ROOT = join(__dirname, '..', '..', '..');
 const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
 const entry = join(ROOT, 'src', 'cli', 'index.ts');
+const validatorFixture = join(ROOT, 'tests', 'fixtures', 'skill-evolution', 'quick-validate.mjs');
 const dirs: string[] = [];
 
 function tempDir(): string {
@@ -172,20 +173,17 @@ describe('skill evolution real CLI boundary', () => {
     });
   });
 
-  it('materializes and invokes the shipped validator through the real CLI', () => {
+  it('materializes and invokes a repository-owned validator through the real CLI', () => {
     const root = tempDir();
     const source = join(root, 'baseline.md');
     const candidate = join(root, 'candidate.md');
     const workspace = join(root, 'workspace');
-    const validator = join(
-      homedir(), '.codex', 'skills', '.system', 'skill-creator', 'scripts', 'quick_validate.py',
-    );
     writeFileSync(source, `---\nname: example\ndescription: Baseline\n---\n\n# Baseline\n`);
     writeFileSync(candidate, `---\nname: example\ndescription: Improved\n---\n\n# Improved\n`);
 
     const result = runCli([
       'materialize', '--source', source, '--candidate', candidate,
-      '--workspace', workspace, '--validator', validator,
+      '--workspace', workspace, '--validator', validatorFixture, '--python', process.execPath,
     ]);
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({
@@ -198,14 +196,11 @@ describe('skill evolution real CLI boundary', () => {
     const root = tempDir();
     const source = join(root, 'SKILL.md');
     const workspace = join(root, 'workspace');
-    const validator = join(
-      homedir(), '.codex', 'skills', '.system', 'skill-creator', 'scripts', 'quick_validate.py',
-    );
     writeFileSync(source, `---\nname: legacy-skill\ndescription: Legacy\ncreated: 2026-07-18\nstatus: draft\n---\n\n# Legacy\n`);
 
     const result = runCli([
       'normalize-frontmatter', '--source', source,
-      '--workspace', workspace, '--validator', validator,
+      '--workspace', workspace, '--validator', validatorFixture, '--python', process.execPath,
     ]);
 
     expect(result.status, result.stderr).toBe(0);
@@ -220,7 +215,8 @@ describe('skill evolution real CLI boundary', () => {
       .not.toContain('candidateContent');
 
     const evaluation = runCli([
-      'evaluate-validation', '--workspace', workspace, '--validator', validator,
+      'evaluate-validation', '--workspace', workspace,
+      '--validator', validatorFixture, '--python', process.execPath,
     ]);
     expect(evaluation.status, evaluation.stderr).toBe(0);
     expect(JSON.parse(evaluation.stdout)).toMatchObject({

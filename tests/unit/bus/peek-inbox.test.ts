@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, readdirSync, mkdirSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, readdirSync, mkdirSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { sendMessage, checkInbox, peekInbox } from '../../../src/bus/message';
@@ -136,6 +136,15 @@ describe('peekInbox — non-consuming inbox depth probe', () => {
     expect(peek.count).toBe(1);
     expect(peek.oldestAgeMs).not.toBeNull();
     expect(peek.oldestAgeMs as number).toBeGreaterThanOrEqual(0);
+  });
+
+  it('clamps a filesystem mtime ahead of the wall clock to zero age', () => {
+    sendMessage(senderPaths, 'sender', 'receiver', 'normal', 'future-mtime');
+    const [messageFile] = readdirSync(receiverPaths.inbox);
+    const future = new Date(Date.now() + 1000);
+    utimesSync(join(receiverPaths.inbox, messageFile), future, future);
+
+    expect(peekInbox(receiverPaths).oldestAgeMs).toBe(0);
   });
 
   it('leaves inflight untouched — peeking must not recover stale inflight the way checkInbox does', () => {

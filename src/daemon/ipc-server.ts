@@ -588,7 +588,10 @@ export class IPCServer {
     // are not filesystem entries, so existsSync is always false there and the
     // EADDRINUSE handler below is the equivalent guard.)
     if (process.platform !== 'win32' && existsSync(this.socketPath)) {
-      const live = await this.probeSocketLive();
+      // Apply the same bounded handoff tolerance used by the EADDRINUSE path.
+      // On Unix an existing socket file reaches this preflight before listen(),
+      // so a one-shot probe would reject a predecessor that is already exiting.
+      const live = await this.probeSocketLiveWithRetry();
       if (live) {
         throw new Error(
           `IPC path ${this.socketPath} is owned by a live process; refusing to start a second daemon.`,

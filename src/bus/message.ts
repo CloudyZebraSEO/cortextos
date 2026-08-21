@@ -480,7 +480,10 @@ export function peekInbox(paths: BusPaths): InboxPeek {
       unreadable += 1;
     }
     try {
-      const age = now - statSync(srcPath).mtimeMs;
+      // Filesystem mtimes can resolve fractionally ahead of the wall-clock
+      // sample taken above. Queue age is an elapsed duration and cannot be
+      // negative, so clamp that clock-resolution artifact at zero.
+      const age = Math.max(0, now - statSync(srcPath).mtimeMs);
       if (oldest === null || age > oldest) oldest = age;
     } catch {
       // A file that vanished between readdir and stat is not an error — it was just delivered.
